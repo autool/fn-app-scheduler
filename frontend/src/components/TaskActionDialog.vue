@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
 import { performAction } from "../api/planner";
-import { actionNames, ruleLabel, savedName, type TaskAction, type TaskRequest } from "../domain/plan";
+import { actionNames, executionOptions, savedName, type TaskAction, type TaskRequest } from "../domain/plan";
 
 const props = defineProps<{ pending: TaskRequest | null }>();
 const emit = defineEmits<{ close: []; completed: [action: TaskAction] }>();
@@ -10,13 +10,12 @@ const confirming = ref(false);
 const confirmError = ref("");
 const trigger = ref("");
 const options = computed(() => [
-  { value: "", label: "全部子任务" },
-  ...(props.pending?.task.triggers ?? []).map((rule, index) => ({
-    value: rule.id, label: (index + 1) + ". " + ruleLabel(rule) + ("times" in rule ? " · " + rule.times.join("、") : "")
-  }))
+  { value: "", label: "全部子任务", keys: [] },
+  ...executionOptions(props.pending?.task.triggers ?? []),
 ]);
+const selectedKeys = computed(() => options.value.find((option) => option.value === trigger.value)?.keys ?? []);
 const executionSteps = computed(() => (props.pending?.task.steps ?? []).filter((step) =>
-  !trigger.value || !step.trigger_ids.length || step.trigger_ids.includes(trigger.value)));
+  !trigger.value || !step.trigger_ids.length || step.trigger_ids.some((id) => selectedKeys.value.includes(id))));
 const confirmLabel = computed(() => props.pending?.action === "run" ? "执行" : "删除");
 const confirmText = computed(() => {
   if (!props.pending) return "";

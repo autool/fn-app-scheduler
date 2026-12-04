@@ -414,6 +414,39 @@ class PowerPlanTest(unittest.TestCase):
         runs = self.plan.snapshot()["runs"]
         self.assertEqual([(run["state"], len(run["results"])) for run in runs], [("skipped", 1), ("queued", 1)])
 
+    def test_one_daily_rule_can_start_at_noon_and_stop_at_night(self):
+        target = {"kind": "app", "target": "trim.media"}
+        draft = {
+            "name": "白天运行", "enabled": True,
+            "triggers": [{"id": "daily", "type": "weekly", "days": list(range(7)),
+                          "times": ["22:00", "12:00"], "time_ids": ["night", "noon"]}],
+            "steps": [
+                target | {"action": "start", "trigger_ids": ["noon"]},
+                target | {"action": "stop", "trigger_ids": ["night"]},
+            ],
+        }
+        task_id = self.plan.save(draft, "1000")
+        plan = self.server.Plan(self.db)
+        trigger = plan.snapshot()["tasks"][0]["triggers"][0]
+        self.assertEqual(list(zip(trigger["times"], trigger["time_ids"])), [("12:00", "noon"), ("22:00", "night")])
+        actions = []
+
+        def execute(kind, action, target):
+            actions.append((kind, action, target))
+            return True, ""
+
+        for hour in (12, 22):
+            plan.tick(dt.datetime(2026, 12, 7, hour).astimezone())
+            self.assertTrue(plan.run_one(execute))
+            self.assertFalse(plan.run_one(execute))
+        plan.manual(task_id, "1000", "night")
+        plan.run_one(execute)
+        self.assertEqual(actions, [
+            ("app", "start", "trim.media"), ("app", "stop", "trim.media"), ("app", "stop", "trim.media"),
+        ])
+        with self.assertRaisesRegex(ValueError, "22:00"):
+            self.plan.save(draft | {"steps": draft["steps"][:1]}, "1000")
+
     def test_upgrade_converts_an_original_single_action_row(self):
         task_id = self.plan.save(self.data, "1000")
         with self.plan.connection() as db:

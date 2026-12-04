@@ -29,7 +29,17 @@ def validate_trigger(raw):
     if (not isinstance(times, list) or not 1 <= len(times) <= 12
             or any(not isinstance(clock, str) or not CLOCK.fullmatch(clock) for clock in times)):
         raise ValueError("每条规则请选择 1 至 12 个有效时间")
-    entry["times"] = sorted(set(times))
+    time_ids = raw.get("time_ids")
+    if time_ids is None:
+        entry["times"] = sorted(set(times))
+    else:
+        if (not isinstance(time_ids, list) or len(time_ids) != len(times)
+                or any(not isinstance(key, str) or not TARGET.fullmatch(key) for key in time_ids)):
+            raise ValueError("规则内的时间标识无效")
+        if len(set(times)) != len(times):
+            raise ValueError("同一条规则里的时间不能重复")
+        # 时间排序时同步移动标识，保证子任务仍然绑定原来的时间点。
+        entry["times"], entry["time_ids"] = map(list, zip(*sorted(zip(times, time_ids))))
     if mode == "weekly":
         return entry | {"days": valid_days(raw.get("days"), 0, 6)}
     if mode == "monthly":
@@ -83,12 +93,18 @@ def validate_plan(data):
     if not isinstance(raw_steps, list) or not 1 <= len(raw_steps) <= 16:
         raise ValueError("请添加 1 至 16 个子任务")
     triggers = [validate_trigger(raw) for raw in raw_triggers]
-    keys = {entry["id"] for entry in triggers}
-    if len(keys) != len(triggers):
+    all_keys = [key for rule in triggers for key in (rule["id"], *rule.get("time_ids", []))]
+    keys = set(all_keys)
+    if len(keys) != len(all_keys):
         raise ValueError("执行时间标识重复")
     steps = [validate_step(raw, keys) for raw in raw_steps]
-    if any(not selected_steps(steps, {key}) for key in keys):
-        raise ValueError("每条执行时间至少要分配一个子任务")
+    for rule in triggers:
+        if "time_ids" in rule:
+            for clock, key in zip(rule["times"], rule["time_ids"]):
+                if not selected_steps(steps, {rule["id"], key}):
+                    raise ValueError(f"规则中的 {clock} 还没有分配子任务")
+        elif not selected_steps(steps, {rule["id"]}):
+            raise ValueError("每条执行规则至少要分配一个子任务")
     return name.strip(), enabled, {"triggers": triggers, "steps": steps}
 
 
@@ -110,6 +126,16 @@ def selected_steps(steps, active):
     return [step for step in steps if not step["trigger_ids"] or active.intersection(step["trigger_ids"])]
 
 
+def manual_execution_keys(triggers, key):
+    for rule in triggers:
+        times = rule.get("time_ids", [])
+        if rule["id"] == key:
+            return {key, *times}
+        if key in times:
+            return {rule["id"], key}
+    raise ValueError("找不到此执行时间")
+
+
 def matches_date(trigger, date):
     mode = trigger["type"]
     if mode == "once":
@@ -119,13 +145,19 @@ def matches_date(trigger, date):
 
 
 def matching_triggers(triggers, now):
+    """返回命中的规则及其时间点，兼容依然绑定整条规则的子任务。"""
     clock = now.strftime("%H:%M")
     minute = int(now.timestamp()) // 60
-    return {
-        trigger["id"] for trigger in triggers
-        if (minute % trigger["minutes"] == 0 if trigger["type"] == "interval"
-            else clock in trigger["times"] and matches_date(trigger, now.date()))
-    }
+    matched = set()
+    for trigger in triggers:
+        if trigger["type"] == "interval":
+            if minute % trigger["minutes"] == 0:
+                matched.add(trigger["id"])
+        elif clock in trigger["times"] and matches_date(trigger, now.date()):
+            matched.add(trigger["id"])
+            if "time_ids" in trigger:
+                matched.add(trigger["time_ids"][trigger["times"].index(clock)])
+    return matched
 
 
 def date_candidates(trigger, today):

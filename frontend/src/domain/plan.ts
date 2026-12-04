@@ -18,7 +18,7 @@ export interface PlanDraft {
   steps: PlanStep[];
 }
 
-type DatedTrigger = { id: string; times: string[] };
+type DatedTrigger = { id: string; times: string[]; time_ids?: string[] };
 export type ScheduleTrigger =
   | (DatedTrigger & { type: "weekly" | "monthly"; days: number[] })
   | (DatedTrigger & { type: "once"; date: string })
@@ -93,6 +93,7 @@ export function matchesQuery(query: string, ...values: string[]): boolean {
 }
 
 export function scheduleDays(days: number[]): string {
+  if (!days.length) return "自选星期";
   return days.length === 7 ? "每天" : "周" + days.map((day) => weekdays[day]).join("、");
 }
 
@@ -101,8 +102,21 @@ export function ruleLabel(rule: ScheduleTrigger): string {
     ? "每 " + rule.minutes / 60 + " 小时"
     : "每 " + rule.minutes + " 分钟";
   if (rule.type === "once") return rule.date || "仅一次";
-  if (rule.type === "monthly") return "每月 " + rule.days.join("、") + " 日";
+  if (rule.type === "monthly") return rule.days.length ? "每月 " + rule.days.join("、") + " 日" : "每月指定日期";
   return scheduleDays(rule.days);
+}
+
+export function executionOptions(rules: ScheduleTrigger[]) {
+  return rules.flatMap((rule, index) => {
+    const prefix = `规则 ${index + 1} · ${ruleLabel(rule)}`;
+    const ids = "times" in rule ? rule.time_ids ?? [] : [];
+    const whole = { value: rule.id, label: ids.length ? prefix + "（全部时间）" : prefix,
+      keys: [rule.id, ...ids] };
+    if (!("times" in rule)) return [whole];
+    return [whole, ...ids.map((id, slot) => ({
+      value: id, label: prefix + " " + (rule.times[slot] || "待填写"), keys: [rule.id, id],
+    }))];
+  });
 }
 
 export function scheduleSummary(task: Task): [string, string] {

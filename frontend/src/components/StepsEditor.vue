@@ -1,19 +1,21 @@
 <script setup lang="ts">
-import { computed } from "vue";
+import { computed, ref, watch } from "vue";
 import { ArrowDownOutlined, ArrowUpOutlined, DeleteOutlined, OrderedListOutlined,
   PlayCircleOutlined, PlusOutlined, StopOutlined, SyncOutlined, DownloadOutlined } from "@antdv-next/icons";
-import { actionNames, kindNames, ruleLabel, type PlanAction, type ScheduleTrigger, type Target } from "../domain/plan";
+import { actionNames, executionOptions, kindNames, ruleLabel, type PlanAction, type ScheduleTrigger, type Target } from "../domain/plan";
 import type { StepDraft } from "../domain/workflow-draft";
 import TargetPicker from "./TargetPicker.vue";
 
-const props = defineProps<{ triggers: ScheduleTrigger[] }>();
+const props = defineProps<{ triggers: ScheduleTrigger[]; activeRule?: ScheduleTrigger }>();
 const steps = defineModel<StepDraft[]>({ required: true });
 const selectedKey = defineModel<number>("selectedKey", { required: true });
-const emit = defineEmits<{ add: [] }>();
+const emit = defineEmits<{ add: []; setTime: [clock: string] }>();
 const active = computed(() => steps.value.find((step) => step.key === selectedKey.value));
-const options = computed(() => props.triggers.map((rule, index) => ({
-  value: rule.id, label: (index + 1) + ". " + ruleLabel(rule) + ("times" in rule ? " · " + rule.times.filter(Boolean).join("、") : ""),
-})));
+const options = computed(() => executionOptions(props.triggers));
+const labels = computed(() => new Map(options.value.map((item) => [item.value, item.label])));
+const clockInput = ref("");
+const validClock = computed(() => /^(?:[01][0-9]|2[0-3]):[0-5][0-9]$/.test(clockInput.value));
+watch([selectedKey, () => props.activeRule?.id], () => { clockInput.value = ""; });
 const targetKinds = [
   { value: "app", label: kindNames.app },
   { value: "container", label: kindNames.container },
@@ -21,6 +23,17 @@ const targetKinds = [
 const icons = { start: PlayCircleOutlined, stop: StopOutlined, pull: DownloadOutlined, rebuild: SyncOutlined };
 const actions = computed<PlanAction[]>(() =>
   active.value?.kind === "container" ? ["start", "stop", "pull", "rebuild"] : ["start", "stop"]);
+
+function timeSummary(step: StepDraft) {
+  if (step.trigger_ids.length) return step.trigger_ids.map((id) => labels.value.get(id) ?? "已移除时间").join("、");
+  return props.triggers.length ? "所有时间" : "手动执行";
+}
+
+function confirmClock() {
+  if (!validClock.value) return;
+  emit("setTime", clockInput.value);
+  clockInput.value = "";
+}
 
 function move(index: number, direction: -1 | 1) {
   if (index + direction < 0 || index + direction >= steps.value.length) return;
@@ -63,7 +76,7 @@ function selectTarget(target: Target) {
           <component :is="icons[step.action]" aria-hidden="true" />
           <span class="workflow-step-caption">
             <strong>{{ actionNames[step.action] }}</strong>
-            <small>{{ step.label || step.target || '选择目标' }}</small>
+            <small>{{ step.label || step.target || '选择目标' }} · {{ timeSummary(step) }}</small>
           </span>
         </button>
         <div class="workflow-step-controls">
@@ -76,7 +89,7 @@ function selectTarget(target: Target) {
         </div>
       </li>
     </ol>
-    <p v-if="steps.length > 1" class="workflow-hint">从上到下执行，失败后停止后续步骤。</p>
+    <p v-if="steps.length > 1" class="workflow-hint">同一时间的子任务从上到下执行，失败后停止后续步骤。</p>
     <template v-if="active">
       <a-segmented block :value="active.kind" :options="targetKinds" aria-label="目标类型" @change="changeKind" />
       <div class="workflow-input">
@@ -88,10 +101,16 @@ function selectTarget(target: Target) {
           支持已停止、能读取原配置的单实例 Compose 容器。重建后由「启动」子任务启动。
         </small>
       </div>
-      <div v-if="triggers.length > 1 || active.trigger_ids.length" class="workflow-input">
+      <div v-if="triggers.length" class="workflow-input">
         <label>执行时间</label>
         <a-select v-model:value="active.trigger_ids" mode="multiple" :options="options" allow-clear
-          placeholder="每条规则都执行" aria-label="子任务使用的规则" class="workflow-wide" />
+          placeholder="所有时间，可选指定时间" aria-label="子任务使用的时间" class="workflow-wide" />
+        <div v-if="activeRule && 'times' in activeRule" class="workflow-inline">
+          <a-input v-model:value="clockInput" type="time" aria-label="为子任务设定时间"
+            class="workflow-clock-input" @press-enter.prevent="confirmClock" />
+          <a-button :disabled="!validClock" size="small" @click="confirmClock">设为执行时间</a-button>
+          <small class="workflow-hint">规则 {{ triggers.indexOf(activeRule) + 1 }} · {{ ruleLabel(activeRule) }}</small>
+        </div>
       </div>
       <TargetPicker :kind="active.kind" :target="active.target" @select="selectTarget" @resolved="selectTarget" />
     </template>

@@ -21,7 +21,7 @@ from urllib.parse import urlsplit
 if __name__ == "__main__":
     # 启动脚本使用 Python 隔离模式，只显式加载同目录的调度模块。
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-from schedule_rules import legacy_workflow, matching_triggers, next_scheduled, selected_steps, validate_plan
+from schedule_rules import legacy_workflow, manual_execution_keys, matching_triggers, next_scheduled, selected_steps, validate_plan
 from container_icons import ContainerIcons
 
 
@@ -247,9 +247,7 @@ class Plan:
             workflow = task["workflow"]
             steps = workflow["steps"]
             if trigger_id is not None:
-                if not any(rule["id"] == trigger_id for rule in workflow["triggers"]):
-                    raise ValueError("找不到此执行时间规则")
-                steps = selected_steps(steps, {trigger_id})
+                steps = selected_steps(steps, manual_execution_keys(workflow["triggers"], trigger_id))
             self.enqueue(db, task, steps, now, owner)
 
     @staticmethod
