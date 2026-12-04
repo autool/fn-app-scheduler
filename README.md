@@ -71,4 +71,8 @@ python3 -B -m unittest -v test_powerplan
 
 欢迎通过 [Issues](https://github.com/autool/fn-app-scheduler/issues) 反馈问题，或提交 Pull Request。反馈时请写上 fnOS 版本、应用版本和复现步骤。图标缺失时，可以附上飞牛应用包名或 Docker 镜像名。
 
-维护者 [autool](https://github.com/autool)。仓库暂未附许可证，随包第三方图标的来源见 [图标说明](frontend/public/icons/SOURCES.md)。
+维护者 [autool](https://github.com/autool)。
+
+## 许可证
+
+项目代码采用 [MIT 许可证](LICENSE)。第三方依赖和图标适用各自的许可证，图标来源见 [图标说明](frontend/public/icons/SOURCES.md)。
