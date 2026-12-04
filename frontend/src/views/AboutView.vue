@@ -27,8 +27,8 @@ function setAppearance(value: string | number) {
         <span class="about-detail"><img class="about-avatar" src="/icons/autool.png" alt="">autool</span>
       </a-descriptions-item>
       <a-descriptions-item label="项目地址">
-        <a class="about-detail" href="https://github.com/autool/fn-powerplan" target="_blank" rel="noopener noreferrer">
-          <GithubOutlined aria-hidden="true" />autool/fn-powerplan
+        <a class="about-detail" href="https://github.com/autool/fn-app-scheduler" target="_blank" rel="noopener noreferrer">
+          <GithubOutlined aria-hidden="true" />autool/fn-app-scheduler
         </a>
       </a-descriptions-item>
       <a-descriptions-item label="NAS 时间">
