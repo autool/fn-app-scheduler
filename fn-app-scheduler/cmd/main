@@ -9,7 +9,8 @@ broker_socket=/run/fn-app-scheduler/exec.sock
 status() {
     systemctl is-active --quiet "$web_unit" &&
         systemctl is-active --quiet "$broker_unit" &&
-        [ -S "$web_socket" ] && [ -S "$broker_socket" ]
+        [ -S "$web_socket" ] && [ -S "$broker_socket" ] &&
+        [ "$(stat -Lc '%a' "$web_socket" 2>/dev/null)" = 666 ]
 }
 
 stop_unit() {
@@ -46,11 +47,13 @@ start_app() {
             return 1
         fi
     done
-    if ! runuser -u "$TRIM_USERNAME" -- test -w "$TRIM_APPDEST" ||
-        ! runuser -u "$TRIM_USERNAME" -- test -w "$TRIM_PKGVAR"; then
+    if ! runuser -u "$TRIM_USERNAME" -g "$TRIM_GROUPNAME" -- test -w "$TRIM_APPDEST" ||
+        ! runuser -u "$TRIM_USERNAME" -g "$TRIM_GROUPNAME" -- test -w "$TRIM_PKGVAR" ||
+        ! runuser -u "$TRIM_USERNAME" -g "$TRIM_GROUPNAME" -- test -x "$TRIM_PKGVAR"; then
         echo "应用账号无法写入网关套接字目录或运行数据目录" >&2
         return 1
     fi
+    /usr/bin/python3 -IB "$broker" --prepare-plan-database "$TRIM_PKGVAR" "$uid" "$gid" || return 1
     # Run the privileged executor from the lifecycle directory.
     systemd-run --unit="$broker_unit" --collect --property=Type=exec \
         --property=RuntimeDirectory=fn-app-scheduler --property=RuntimeDirectoryMode=0755 \

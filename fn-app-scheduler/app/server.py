@@ -501,8 +501,9 @@ if __name__ == "__main__":
     web_socket, broker_socket, database = sys.argv[1:]
     os.umask(0o077)
     Path(web_socket).unlink(missing_ok=True)
+    plan = Plan(database)
     with Server(web_socket, Handler) as server:
-        server.plan = Plan(database)
+        server.plan = plan
         server.container_icons = ContainerIcons()
         def broker(kind, action, target=None):
             return request_broker(broker_socket, kind, action, target)

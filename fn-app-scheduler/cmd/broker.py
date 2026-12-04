@@ -1,6 +1,7 @@
 """Local privileged executor for the package's dedicated account."""
 
 import base64
+from contextlib import ExitStack
 import json
 import os
 import re
@@ -452,7 +453,42 @@ class Broker(socketserver.ThreadingMixIn, socketserver.TCPServer):
         self.socket.bind(self.server_address)
 
 
+def prepare_plan_database(directory, uid, gid):
+    """恢复本应用数据库及 SQLite 辅助文件的属主，保留原有任务和事务。"""
+    path = Path(directory).resolve(strict=True)
+    if uid <= 0 or gid <= 0 or not re.fullmatch(r"/vol[0-9]+/@appdata/fn-app-scheduler", path.as_posix()):
+        raise ValueError("应用数据目录或运行账号无效")
+    with ExitStack() as resources:
+        directory_fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        resources.callback(os.close, directory_fd)
+        files = []
+        for suffix in ("", "-journal", "-wal", "-shm"):
+            name = "plan.sqlite3" + suffix
+            try:
+                descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
+            except FileNotFoundError:
+                continue
+            resources.callback(os.close, descriptor)
+            info = os.fstat(descriptor)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid not in (0, uid):
+                raise ValueError(f"{name} 的类型或属主异常")
+            files.append((descriptor, info))
+        for descriptor, info in files:
+            if (info.st_uid, info.st_gid) != (uid, gid):
+                os.fchown(descriptor, uid, gid)
+            if stat.S_IMODE(info.st_mode) != 0o600:
+                os.fchmod(descriptor, 0o600)
+
+
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--prepare-plan-database"]:
+        _, _, directory, uid, gid = sys.argv
+        try:
+            prepare_plan_database(directory, int(uid), int(gid))
+        except (OSError, ValueError) as error:
+            sys.exit(f"无法准备任务数据库：{error}")
+        sys.exit(0)
+
     path, uid, gid = sys.argv[1:]
     Path(path).unlink(missing_ok=True)
     os.umask(0o077)
