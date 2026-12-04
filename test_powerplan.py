@@ -1,0 +1,431 @@
+import datetime as dt
+import base64
+import importlib.util
+import json
+import os
+import tempfile
+import unittest
+import subprocess
+import sys
+from email.message import Message
+from pathlib import Path
+from unittest.mock import patch
+
+PACKAGE = Path(__file__).parent / "fn-app-scheduler"
+
+
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, PACKAGE / path)
+    module = importlib.util.module_from_spec(spec)
+    sys.path.insert(0, str((PACKAGE / path).parent))
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.path.pop(0)
+    return module
+
+
+class PowerPlanTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.server = load("powerplan", "app/server.py")
+        self.broker = load("broker", "cmd/broker.py")
+        self.db = Path(self.tmp.name) / "data.sqlite3"
+        self.plan = self.server.Plan(self.db)
+        self.data = dict(name="关闭备份", kind="container", target="backup", action="stop",
+                         time="23:05", days=[0, 2], enabled=True)
+
+    def test_background_without_session_and_deduplication_after_restart(self):
+        self.plan.save(self.data, "1000")
+        when = dt.datetime(2026, 11, 30, 23, 5, tzinfo=dt.timezone(dt.timedelta(hours=8)))
+        self.plan.tick(when)
+        self.plan.tick(when)
+        seen = []
+        self.plan.run_one(lambda *args: (seen.append(args) or True, "OK"))
+        resumed = self.server.Plan(self.db)
+        resumed.tick(when)
+        self.assertFalse(resumed.run_one(lambda *args: (False, "unexpected")))
+        self.assertEqual(seen, [("container", "stop", "backup")])
+        self.assertEqual(resumed.snapshot()["runs"][0]["state"], "success")
+
+    def test_disabled_wrong_day_and_unconfirmed_run(self):
+        task = self.plan.save(self.data | {"enabled": False}, "1000")
+        self.plan.tick(dt.datetime(2026, 11, 30, 23, 5))
+        self.assertEqual(self.plan.snapshot()["runs"], [])
+        self.plan.manual(task, "1000")
+        recovered = self.server.Plan(self.db)
+        self.assertFalse(recovered.run_one(lambda *args: (True, "unexpected")))
+        self.assertEqual(recovered.snapshot()["runs"][0]["state"], "skipped")
+
+    def test_switch_pauses_schedule_and_keeps_manual_execution_available(self):
+        task = self.plan.save(self.data, "1000")
+        when = dt.datetime(2026, 11, 30, 23, 5).astimezone()
+        self.plan.tick(when)
+        self.plan.set_enabled(task, False)
+        state = self.plan.snapshot()
+        self.assertFalse(state["tasks"][0]["enabled"])
+        self.assertIsNone(state["tasks"][0]["next_run"])
+        self.assertIsNone(state["tasks"][0]["last_run"])
+        self.assertEqual(state["runs"][0]["state"], "skipped")
+        self.plan.manual(task, "1000")
+        self.plan.run_one(lambda *args: (True, "OK"))
+        self.assertIsNotNone(self.plan.snapshot()["tasks"][0]["last_run"])
+        self.plan.set_enabled(task, True)
+        self.assertIsNotNone(self.plan.snapshot()["tasks"][0]["next_run"])
+
+    def test_next_schedule_uses_the_selected_nas_weekdays(self):
+        task = {"id": 1, "enabled": True, "time": "23:05", "days": (1 << 0) | (1 << 2)}
+        before = dt.datetime(2026, 11, 30, 23, 4).astimezone()
+        self.assertTrue(self.server.next_scheduled(task, before, set()).startswith("2026-11-30T23:05"))
+        seen = {(1, "2026-11-30 23:05")}
+        self.assertTrue(self.server.next_scheduled(task, before, seen).startswith("2026-12-02T23:05"))
+
+    def test_upgrade_uses_historical_execution_for_last_run(self):
+        task = self.plan.save(self.data, "1000")
+        self.plan.manual(task, "1000")
+        self.plan.run_one(lambda *args: (True, "OK"))
+        with self.plan.connection() as db:
+            historical = db.execute("SELECT queued FROM runs WHERE task_id=?", (task,)).fetchone()[0]
+            db.execute("ALTER TABLE tasks DROP COLUMN last_run")
+        upgraded = self.server.Plan(self.db)
+        self.assertEqual(upgraded.snapshot()["tasks"][0]["last_run"], historical)
+
+    def test_gateway_admin_and_unique_headers_required(self):
+        headers = Message()
+        headers["X-Trim-Userid"] = "1000"
+        headers["X-Trim-Isadmin"] = "false"
+        self.assertIsNone(self.server.administrator(headers))
+        headers.replace_header("X-Trim-Isadmin", "true")
+        self.assertEqual(self.server.administrator(headers), "1000")
+        headers["X-Trim-Isadmin"] = "true"
+        self.assertIsNone(self.server.administrator(headers))
+
+    def test_broker_allows_only_actions_and_safe_targets(self):
+        valid = dict(kind="app", action="stop", target="media-center")
+        self.assertEqual(self.broker.command(valid), ["appcenter-cli", "stop", "media-center"])
+        for request in [valid | {"target": "--help"}, valid | {"target": "a;id"},
+                        valid | {"target": "fn-app-scheduler"}, valid | {"target": "python312"},
+                        valid | {"action": "uninstall"}, valid | {"kind": "other"}]:
+            with self.assertRaises(ValueError):
+                self.broker.command(request)
+
+    def test_installed_apps_come_from_registration_manifests(self):
+        root = Path(self.tmp.name) / "apps"
+        root.mkdir()
+        manifests = {
+            "trim.media": 'appname="trim.media"\ndisplay_name = "飞牛影视"\nctl_stop=true\n',
+            "immich": "appname=immich\ndisplay_name=Immich\n",
+            "static-site": "appname=static-site\nctl_stop=false\n",
+            "python312": "appname=python312\ndisplay_name=Python 3.12\n",
+            "wrong-id": "appname=other\ndisplay_name=Other\n",
+        }
+        for name, manifest in manifests.items():
+            directory = root / name
+            directory.mkdir()
+            (directory / "manifest").write_text(manifest, encoding="utf-8")
+        (root / "stray").mkdir()
+        self.assertEqual(self.broker.installed_apps(root), [
+            {"id": "immich", "label": "Immich"},
+            {"id": "trim.media", "label": "飞牛影视"},
+        ])
+
+    def test_deferred_names_read_locale_or_fall_back_without_placeholder(self):
+        root = Path(self.tmp.name) / "apps"
+        for package, key, folders, locale, content in (
+            ("trim.media", "display_name", "i18n", "zh-CN", '[common]\ndisplay_name="本机影视"\n'),
+            ("fygo-browser", "display_name", None, None, None),
+            ("trim.music", "display_name", None, None, None),
+            ("trim.preview", "display_name", None, None, None),
+            ("third-party", "displayName", "target/i18n", "en-US", '[common]\ndisplayName="Example App"\n'),
+            ("missing", "display_name", "i18n", "zh-CN", '[other]\ndisplay_name="Wrong section"\n'),
+        ):
+            app_dir = root / package
+            app_dir.mkdir(parents=True)
+            (app_dir / "manifest").write_text('display_name="${common.' + key + '}"\n', encoding="utf-8")
+            if folders:
+                translations = app_dir / folders
+                translations.mkdir(parents=True)
+                (translations / locale).write_text(content, encoding="utf-8-sig")
+        names = {app["id"]: app["label"] for app in self.broker.installed_apps(root)}
+        self.assertEqual(names, {"trim.media": "本机影视", "fygo-browser": "Chrome 浏览器",
+                                 "trim.music": "飞牛音乐", "trim.preview": "文件预览",
+                                 "third-party": "Example App", "missing": "missing"})
+
+    def test_idle_status_timer_and_worker_do_not_open_plan_database(self):
+        self.plan.save(self.data, "1000")
+        start = dt.datetime(2026, 11, 30, 20, 0)
+        with patch.object(self.server.sqlite3, "connect", wraps=self.server.sqlite3.connect) as connect:
+            for minute in range(90):
+                self.plan.tick(start + dt.timedelta(minutes=minute))
+                self.assertEqual(len(self.plan.snapshot()["tasks"]), 1)
+                self.assertFalse(self.plan.run_one(lambda *args: self.fail("Unexpected execution")))
+            connect.assert_not_called()
+
+    def test_repeated_due_slot_does_not_reopen_database(self):
+        self.plan.save(self.data, "1000")
+        when = dt.datetime(2026, 11, 30, 23, 5)
+        self.plan.tick(when)
+        with patch.object(self.server.sqlite3, "connect", wraps=self.server.sqlite3.connect) as connect:
+            self.plan.tick(when)
+            self.assertEqual(len(self.plan.snapshot()["runs"]), 1)
+            connect.assert_not_called()
+
+    def test_command_spinner_is_hidden_in_old_and_new_records(self):
+        task = self.plan.save(self.data, "1000")
+        self.plan.manual(task, "1000")
+        output = "\x1b[?25l\\ stopping. | stopping.. / stopping... - stopping....\r\x1b[?25h" \
+                 "[Info]Application [backup] stop success"
+        self.plan.run_one(lambda *args: (True, output))
+        with self.plan.connection() as db:
+            self.assertEqual(db.execute("SELECT message FROM runs").fetchone()[0],
+                             "[Info]Application [backup] stop success")
+            db.execute("UPDATE runs SET message=?", (output,))
+        reopened = self.server.Plan(self.db)
+        self.assertEqual(reopened.snapshot()["runs"][0]["message"], "[Info]Application [backup] stop success")
+
+    def test_application_error_text_takes_precedence_over_exit_zero(self):
+        result = subprocess.CompletedProcess([], 0, "\\ stopping.\r[Error]Application [backup] is not installed", "")
+        with patch.object(self.broker.subprocess, "run", return_value=result):
+            response = self.broker.execute(dict(kind="app", target="backup", action="stop"))
+        self.assertFalse(response["ok"])
+        self.assertIn("is not installed", response["message"])
+
+    def test_icons_prefer_the_small_package_image_and_allow_large_fallback(self):
+        root = Path(self.tmp.name) / "apps"
+        package = root / "trim.media"
+        package.mkdir(parents=True)
+        (package / "manifest").write_text("appname=trim.media\n", encoding="utf-8")
+        small = b"\x89PNG\r\n\x1a\nsample"
+        large = b"\xff\xd8\xffsample"
+        (package / "ICON.PNG").write_bytes(small)
+        (package / "ICON_256.PNG").write_bytes(large)
+        with patch.object(self.broker, "APP_ROOT", root):
+            self.assertTrue(self.broker.installed_apps(root)[0]["icon"])
+            request = {"kind": "app", "action": "icon", "target": "trim.media"}
+            reply = self.broker.execute(request)
+            self.assertEqual(reply["type"], "image/png")
+            self.assertEqual(base64.b64decode(reply["data"]), small)
+            (package / "ICON.PNG").write_bytes(b"<svg></svg>")
+            reply = self.broker.execute(request)
+            self.assertEqual(reply["type"], "image/jpeg")
+            self.assertEqual(base64.b64decode(reply["data"]), large)
+            self.assertFalse(self.broker.execute(request | {"target": "../trim.media"})["ok"])
+
+    def test_desktop_icon_uses_primary_entry_and_safe_local_paths(self):
+        root = Path(self.tmp.name) / "apps"
+        package = root / "trim.media"
+        ui = package / "target" / "desktop"
+        ui.mkdir(parents=True)
+        (package / "manifest").write_text(
+            "appname=trim.media\ndesktop_uidir=desktop\ndesktop_applaunchname=trim.media.Main\n",
+            encoding="utf-8",
+        )
+        png = b"\x89PNG\r\n\x1a\nprimary"
+        (ui / "main_256.png").write_bytes(png)
+        (ui / "other.png").write_bytes(b"\x89PNG\r\n\x1a\nother")
+        entries = {
+            "trim.media.Other": {"icon": "other.png"},
+            "trim.media.Main": {"icon": "main_{0}.png"},
+        }
+        (ui / "config").write_text(json.dumps({".url": entries}), encoding="utf-8")
+        self.assertTrue(self.broker.installed_apps(root)[0]["icon"])
+        self.assertEqual(self.broker.read_app_icon(root, "trim.media"), ("image/png", png))
+
+        (package / "target" / "outside.png").write_bytes(png)
+        entries = {"trim.media.Main": {"icon": "../outside.png"}}
+        (ui / "config").write_text(json.dumps({".url": entries}), encoding="utf-8")
+        self.assertNotIn("icon", self.broker.installed_apps(root)[0])
+        self.assertIsNone(self.broker.read_app_icon(root, "trim.media"))
+
+    def test_docker_target_includes_image_for_icon_matching(self):
+        line = json.dumps({"Names": "backup", "State": "running", "Image": "lscr.io/linuxserver/qbittorrent:latest"})
+        with patch.object(self.broker.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, line, "")):
+            result = self.broker.execute({"kind": "container", "action": "list"})
+        self.assertEqual(result["items"][0]["image"], "lscr.io/linuxserver/qbittorrent:latest")
+
+    def test_icon_reads_nested_payload_and_size_in_directory(self):
+        root = Path(self.tmp.name) / "apps"
+        package = root / "code.editor"
+        ui = package / "target" / "app" / "ui"
+        actual = ui / "images" / "96" / "editor.png"
+        actual.parent.mkdir(parents=True)
+        (package / "manifest").write_text("appname=code.editor\ndesktop_uidir=ui\n", encoding="utf-8")
+        (ui / "config").write_text(
+            json.dumps({".url": {"code.editor.Main": {"icon": "images/{0}/editor.png"}}}), encoding="utf-8"
+        )
+        png = b"\x89PNG\r\n\x1a\nnative"
+        actual.write_bytes(png)
+        self.assertTrue(self.broker.installed_apps(root)[0]["icon"])
+        self.assertEqual(self.broker.read_app_icon(root, "code.editor"), ("image/png", png))
+
+    def test_icon_finds_hyphenated_filename_when_desktop_configuration_is_missing(self):
+        root = Path(self.tmp.name) / "apps"
+        package = root / "motrix"
+        images = package / "target" / "ui" / "img"
+        images.mkdir(parents=True)
+        (package / "manifest").write_text("appname=motrix\n", encoding="utf-8")
+        data = b"\x89PNG\r\n\x1a\nnative"
+        (images / "Icon-64.PNG").write_bytes(data)
+        self.assertEqual(self.broker.read_app_icon(root, "motrix"), ("image/png", data))
+
+    def test_system_package_svg_can_be_read_from_its_app_center_payload(self):
+        root = Path(self.tmp.name) / "apps"
+        system_center = Path(self.tmp.name) / "@appcenter"
+        registration = root / "trim.photos"
+        registration.mkdir(parents=True)
+        (registration / "manifest").write_text("appname=trim.photos\n", encoding="utf-8")
+        ui = system_center / "trim.photos" / "ui"
+        (ui / "images").mkdir(parents=True)
+        icon = b'<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64"/></svg>'
+        (ui / "images" / "icon.svg").write_bytes(icon)
+        with patch.object(self.broker, "SYSTEM_APP_CENTER", system_center, create=True):
+            self.assertTrue(self.broker.installed_apps(root)[0]["icon"])
+            self.assertEqual(self.broker.read_app_icon(root, "trim.photos"), ("image/svg+xml", icon))
+
+    def test_gateway_profile_uses_the_request_username(self):
+        headers = Message()
+        headers["X-Trim-Userid"] = "1000"
+        headers["X-Trim-Isadmin"] = "true"
+        headers["X-Trim-Username"] = "nas-admin"
+        self.assertEqual(self.server.gateway_profile(headers, "1000"), {"uid": "1000", "username": "nas-admin"})
+        headers["X-Trim-Username"] = "duplicate"
+        self.assertEqual(self.server.gateway_profile(headers, "1000"), {"uid": "1000", "username": None})
+
+    def test_app_icon_can_use_the_matching_app_metadata_cache(self):
+        files = Path(self.tmp.name)
+        registration = files / "apps" / "trim.security"
+        registration.mkdir(parents=True)
+        (registration / "manifest").write_text("appname=trim.security\n", encoding="utf-8")
+        system_center = files / "system" / "@appcenter"
+        system_center.mkdir(parents=True)
+        cache = system_center.parent / "@appmeta" / "trim.security" / "icons"
+        cache.mkdir(parents=True)
+        data = b"\x89PNG\r\n\x1a\napp metadata"
+        (cache / "64.png").write_bytes(data)
+        with patch.object(self.broker, "SYSTEM_APP_CENTER", system_center):
+            self.assertTrue(self.broker.installed_apps(registration.parent)[0]["icon"])
+            self.assertEqual(self.broker.read_app_icon(registration.parent, "trim.security"), ("image/png", data))
+
+    def test_app_icon_exposes_a_second_distinct_original_without_losing_the_first(self):
+        root = Path(self.tmp.name) / "apps"
+        package = root / "trim.media"
+        images = package / "target" / "ui" / "images"
+        images.mkdir(parents=True)
+        (package / "manifest").write_text("appname=trim.media\n", encoding="utf-8")
+        first = b"\x89PNG\r\n\x1a\nprimary"
+        second = b"\x89PNG\r\n\x1a\nalternate"
+        (package / "ICON.PNG").write_bytes(first)
+        (package / "ICON_256.PNG").write_bytes(first)
+        (images / "icon_64.png").write_bytes(second)
+        self.assertEqual(self.broker.read_app_icon(root, "trim.media"), ("image/png", first))
+        self.assertEqual(self.broker.read_app_icon(root, "trim.media", alternate=True), ("image/png", second))
+
+    def test_docker_online_lookup_only_downloads_public_catalogue_matches_and_caches(self):
+        calls = []
+        data = b"RIFF\x08\x00\x00\x00WEBPtest"
+        def fetch(path, limit):
+            calls.append(path)
+            if path.endswith("metadata.json"):
+                return b'{"ceph": {"aliases": ["Ceph Storage"]}}'
+            if path.endswith("index-consolidated.json"):
+                return b'[["Secondary", "secondary", "N", "Y", "Y"]]'
+            if path.endswith("/ceph.webp"):
+                return data
+            if path.endswith("/secondary.png"):
+                return b"\x89PNG\r\n\x1a\nalternate format"
+            return None
+
+        icons = self.server.ContainerIcons(fetch)
+        self.assertEqual(icons.resolve("ceph-storage"), (data, "image/webp"))
+        self.assertEqual(icons.resolve("ceph-storage"), (data, "image/webp"))
+        self.assertIn("/webp/ceph.webp", calls[-1])
+        self.assertEqual(len(calls), 2)
+        self.assertIsNone(icons.resolve("private-build-123"))
+        self.assertIsNone(icons.resolve("private-build-123"))
+        self.assertIsNone(icons.resolve("../wrong"))
+        self.assertEqual(len(calls), 3)
+        self.assertNotIn("private-build", " ".join(calls))
+        self.assertEqual(icons.resolve("secondary")[1], "image/png")
+
+    def test_plan_runs_only_steps_assigned_to_each_trigger_in_saved_order(self):
+        self.plan.save({
+            "name": "影音", "enabled": True,
+            "triggers": [
+                {"id": "day", "type": "weekly", "days": [0], "times": ["08:00", "09:00"]},
+                {"id": "night", "type": "once", "date": "2026-12-07", "times": ["23:00"]},
+            ],
+            "steps": [
+                {"kind": "app", "target": "trim.media", "action": "start", "trigger_ids": ["day"]},
+                {"kind": "container", "target": "media", "action": "stop", "trigger_ids": ["night"]},
+                {"kind": "container", "target": "media", "action": "pull", "trigger_ids": ["night"]},
+                {"kind": "container", "target": "media", "action": "rebuild", "trigger_ids": ["night"]},
+            ],
+        }, "1000")
+        seen = []
+        def execute(kind, action, target):
+            seen.append((kind, action, target))
+            return action != "pull", action
+        for hour in (8, 9, 23, 23):
+            self.plan.tick(dt.datetime(2026, 12, 7, hour).astimezone())
+            self.plan.run_one(execute)
+        self.assertEqual([command[1] for command in seen], ["start", "start", "stop", "pull"])
+        states = [step["state"] for step in self.plan.snapshot()["runs"][0]["results"]]
+        self.assertEqual(states, ["success", "failure", "skipped"])
+
+    def test_matching_rules_coalesce_and_busy_plan_skips_the_next_event(self):
+        self.plan.save({
+            "name": "影音", "enabled": True,
+            "triggers": [
+                {"id": "monthly", "type": "monthly", "days": [7, 31], "times": ["08:00", "09:00"]},
+                {"id": "interval", "type": "interval", "minutes": 1},
+            ],
+            "steps": [{"kind": "app", "target": "trim.media", "action": "start", "trigger_ids": []}],
+        }, "1000")
+        self.plan.tick(dt.datetime(2026, 12, 7, 8).astimezone())
+        self.plan.tick(dt.datetime(2026, 12, 7, 8, 1).astimezone())
+        runs = self.plan.snapshot()["runs"]
+        self.assertEqual([(run["state"], len(run["results"])) for run in runs], [("skipped", 1), ("queued", 1)])
+
+    def test_upgrade_converts_an_original_single_action_row(self):
+        task_id = self.plan.save(self.data, "1000")
+        with self.plan.connection() as db:
+            db.execute("ALTER TABLE tasks DROP COLUMN workflow")
+            db.execute("ALTER TABLE runs DROP COLUMN results")
+        plan = self.server.Plan(self.db)
+        task = plan.snapshot()["tasks"][0]
+        self.assertEqual(task["triggers"][0]["times"], [self.data["time"]])
+        self.assertEqual(task["triggers"][0]["days"], self.data["days"])
+        self.assertEqual(task["steps"], [{
+            "kind": "container", "target": "backup", "action": "stop", "trigger_ids": [],
+        }])
+        plan.manual(task_id, "1000")
+        self.assertTrue(plan.run_one(lambda *args: (args == ("container", "stop", "backup"), "")))
+        self.assertEqual(plan.snapshot()["runs"][0]["state"], "success")
+
+    def test_container_pull_uses_image_from_inspect(self):
+        inspect = {"Config": {"Image": "example.test/my/image:stable"}, "Id": "a" * 64, "State": {"Running": False}}
+        responses = [
+            subprocess.CompletedProcess([], 0, json.dumps(inspect), ""),
+            subprocess.CompletedProcess([], 0, "Downloaded newer image", ""),
+        ]
+        with patch.object(self.broker.subprocess, "run", side_effect=responses) as run:
+            reply = self.broker.execute({"kind": "container", "action": "pull", "target": "backup"})
+        self.assertTrue(reply["ok"])
+        self.assertEqual(run.call_args.args[0][-4:], ["image", "pull", "--", "example.test/my/image:stable"])
+
+    @unittest.skipUnless(hasattr(os, "O_NOFOLLOW"), "Linux symlink check")
+    def test_icon_file_symlinks_are_not_served(self):
+        root = Path(self.tmp.name) / "apps"
+        package = root / "trim.media"
+        package.mkdir(parents=True)
+        (package / "manifest").write_text("appname=trim.media\n", encoding="utf-8")
+        unrelated = Path(self.tmp.name) / "private.png"
+        unrelated.write_bytes(b"\x89PNG\r\n\x1a\nsample")
+        (package / "ICON.PNG").symlink_to(unrelated)
+        with patch.object(self.broker, "APP_ROOT", root):
+            self.assertFalse(self.broker.execute({"kind": "app", "action": "icon", "target": "trim.media"})["ok"])
+
+
+if __name__ == "__main__":
+    unittest.main()

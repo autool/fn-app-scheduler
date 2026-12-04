@@ -1,0 +1,23 @@
+{
+  "name": "fn-app-scheduler-web",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "vue-tsc --noEmit && vite build",
+    "test": "node --test src/composables/host-theme.test.ts src/domain/target-icons.test.ts"
+  },
+  "dependencies": {
+    "@antdv-next/icons": "1.1.2",
+    "@trimjs/web-app": "0.7.0",
+    "antdv-next": "1.8.3",
+    "vue": "^3.5.26"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@vitejs/plugin-vue": "^6.0.1",
+    "typescript": "^5.9.3",
+    "vue-tsc": "^3.1.7",
+    "vite": "^7.2.2"
+  }
+}

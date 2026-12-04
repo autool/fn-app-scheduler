@@ -1,0 +1,14 @@
+{
+  ".url": {
+    "fn-app-scheduler.Application": {
+      "title": "定时启停",
+      "icon": "images/icon_{0}.png",
+      "type": "iframe",
+      "protocol": "",
+      "gatewayPrefix": "/app/fn-app-scheduler",
+      "gatewaySocket": "app.sock",
+      "url": "/app/fn-app-scheduler/",
+      "allUsers": false
+    }
+  }
+}

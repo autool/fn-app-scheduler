@@ -1,0 +1,4 @@
+* text=auto
+fn-app-scheduler/cmd/* text eol=lf
+*.png binary
+*.PNG binary
