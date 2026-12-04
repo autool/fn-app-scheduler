@@ -1,7 +1,7 @@
 appname=fn-app-scheduler
 version=0.1.0
 display_name=定时启停
-desc=用飞牛账号登录，为应用和 Docker 容器设置多个执行时间，按顺序启动、停止、拉取镜像或重建，并查看执行记录。
+desc=定时启动或停止飞牛应用和 Docker 容器。支持多个执行时间、按顺序运行子任务和查看执行记录。Docker 容器还可定时拉取镜像和重建。
 source=thirdparty
 platform=all
 maintainer=autool
