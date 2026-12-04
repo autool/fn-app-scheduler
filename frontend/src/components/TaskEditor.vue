@@ -76,7 +76,7 @@ async function save() {
 </script>
 
 <template>
-<a-drawer v-model:open="editorOpen" root-class="task-drawer" size="min(100vw, clamp(880px, 81vw, 1640px))"
+<a-drawer v-model:open="editorOpen" root-class="task-drawer" size="min(100vw, clamp(880px, 82vw, 1240px))"
   :title="task ? '编辑任务' : '新建任务'" :mask="{ closable: !saving }" :closable="!saving" :keyboard="!saving">
   <a-form v-if="open" layout="vertical" class="workflow-form" @finish="save">
     <div class="workflow-settings">

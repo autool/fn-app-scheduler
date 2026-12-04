@@ -269,6 +269,33 @@ class PowerPlanTest(unittest.TestCase):
         (images / "Icon-64.PNG").write_bytes(data)
         self.assertEqual(self.broker.read_app_icon(root, "motrix"), ("image/png", data))
 
+    def test_desktop_entry_icon_precedes_the_app_center_package_icon(self):
+        root = Path(self.tmp.name) / "apps"
+        package = root / "trim.text-editor"
+        ui = package / "target/ui"
+        (ui / "images").mkdir(parents=True)
+        (package / "manifest").write_text("appname=trim.text-editor\ndesktop_uidir=ui\n", encoding="utf-8")
+        (ui / "config").write_text(
+            json.dumps({".url": {"trim.text-editor": {"icon": "images/icon_{0}.png"}}}), encoding="utf-8"
+        )
+        package_icon = b"\x89PNG\r\n\x1a\npackage"
+        desktop_icon = b"\x89PNG\r\n\x1a\ndesktop"
+        (package / "ICON.PNG").write_bytes(package_icon)
+        (ui / "images/icon_64.png").write_bytes(desktop_icon)
+        self.assertEqual(self.broker.read_app_icon(root, "trim.text-editor"), ("image/png", desktop_icon))
+        (ui / "images/icon_64.png").unlink()
+        self.assertEqual(self.broker.read_app_icon(root, "trim.text-editor"), ("image/png", package_icon))
+
+    def test_icon_can_use_the_fnos_apps_own_static_favicon(self):
+        root = Path(self.tmp.name) / "apps"
+        package = root / "trim.media"
+        assets = package / "target/static/static"
+        assets.mkdir(parents=True)
+        (package / "manifest").write_text("appname=trim.media\n", encoding="utf-8")
+        icon = b"\x89PNG\r\n\x1a\napplication favicon"
+        (assets / "favicon.png").write_bytes(icon)
+        self.assertEqual(self.broker.read_app_icon(root, "trim.media"), ("image/png", icon))
+
     def test_system_package_svg_can_be_read_from_its_app_center_payload(self):
         root = Path(self.tmp.name) / "apps"
         system_center = Path(self.tmp.name) / "@appcenter"

@@ -279,11 +279,7 @@ def named_icons(directory, app_id, roots, *, numeric=False):
 
 
 def app_icon_files(package, fields, roots, metadata):
-    # 保留注册目录、实际程序目录与已知系统安装目录的优先级。
     bases = dict.fromkeys((roots[0], package / "target", *roots[1:]))
-    for base in bases:
-        for filename in ICON_FILES:
-            yield base / filename
     # 某些安装布局保留完整包目录，UI 会多一层 app。显式配置优先。
     payloads = dict.fromkeys(path for base in (package / "target", *roots) for path in (base, base / "app"))
     ui_dirs = dict.fromkeys(
@@ -292,9 +288,13 @@ def app_icon_files(package, fields, roots, metadata):
     )
     for ui in ui_dirs:
         yield from desktop_icons(ui, roots, fields.get("desktop_applaunchname"))
+    for base in bases:
+        for filename in ICON_FILES:
+            yield base / filename
     file_roots = [*roots, *metadata]
     # 旧版应用也可能将自己的图标放在随包发布的 Web 静态资源里。
-    web_roots = (base / entry for base in payloads for entry in ("www", "web", "public", "dist", "server/dist"))
+    web_roots = (base / entry for base in payloads
+                 for entry in ("www", "web", "public", "dist", "server/dist", "static", "static/static"))
     for directory in dict.fromkeys(
         path for base in (*ui_dirs, *payloads, *web_roots)
         if base.is_dir()
@@ -448,6 +448,7 @@ class Request(socketserver.StreamRequestHandler):
 class Broker(socketserver.ThreadingMixIn, socketserver.TCPServer):
     address_family = getattr(socket, "AF_UNIX", None)
     daemon_threads = True
+    request_queue_size = 64
 
     def server_bind(self):
         self.socket.bind(self.server_address)

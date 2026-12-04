@@ -347,6 +347,7 @@ def request_broker(path, kind, action, target=None):
 class Server(socketserver.ThreadingMixIn, socketserver.TCPServer):
     address_family = getattr(socket, "AF_UNIX", None)
     daemon_threads = True
+    request_queue_size = 64
 
     def server_bind(self):
         self.socket.bind(self.server_address)

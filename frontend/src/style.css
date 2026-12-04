@@ -105,7 +105,7 @@ h2 { margin: 0 0 10px; font-size: 16px; color: var(--ink); }
 .field-head h2 { margin: 0; }
 .picker { margin-top: 9px; border: 1px solid var(--picker-edge); border-radius: 8px; overflow: hidden; }
 .picker > .ant-input-affix-wrapper { border-width: 0 0 1px; border-radius: 0; box-shadow: none; }
-.target-list { display: grid; gap: 2px; max-height: clamp(150px, calc(100dvh - 520px), 430px); overflow: auto; }
+.target-list { display: grid; gap: 2px; max-height: clamp(150px, 36dvh, 390px); overflow: auto; }
 .target-list:not(:empty) { padding: 5px; }
 .picker-message { margin: 0; padding: 17px 10px; text-align: center; color: var(--muted); }
 .target-row {
@@ -140,7 +140,7 @@ h2 { margin: 0 0 10px; font-size: 16px; color: var(--ink); }
 .workflow-settings > .ant-checkbox-wrapper { min-height: 32px; align-items: center; }
 .workflow-input { gap: 5px; }
 .workflow-input label, .target-editor h3 { font-size: 13px; font-weight: 600; margin: 0; }
-.workflow-grid { display: grid; grid-template-columns: minmax(0, .85fr) minmax(0, 1.15fr); gap: 16px; }
+.workflow-grid { display: grid; grid-template-columns: clamp(280px, 34%, 380px) minmax(0, 1fr); align-items: start; gap: 16px; }
 .workflow-section { align-content: start; border: 1px solid var(--edge); border-radius: 12px; padding: 12px; }
 .workflow-section .field-head, .workflow-section .workflow-hint { margin: 0; }
 .workflow-section .field-head h2 { font-size: 15px; }
