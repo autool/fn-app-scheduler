@@ -6,7 +6,7 @@ import { matchesQuery, type Target, type TargetKind } from "../domain/plan";
 import TargetIcon from "./TargetIcon.vue";
 
 const props = defineProps<{ kind: TargetKind; target: string }>();
-const emit = defineEmits<{ select: [target: Target]; resolved: [target: Target] }>();
+const emit = defineEmits<{ select: [target: Target]; loaded: [kind: TargetKind, targets: Target[]] }>();
 const containerStates: Record<string, string | undefined> = {
   running: "运行中", exited: "已停止", created: "已创建", paused: "已暂停", restarting: "重启中", dead: "已退出"
 };
@@ -32,6 +32,7 @@ async function load(force = false) {
     const items = await getTargets(kind);
     if (request === version) {
       cache[kind] = items;
+      emit("loaded", kind, items);
       // 手动刷新时重新请求本机原图，之前加载失败的应用也有机会恢复。
       if (force && kind === "app") nativeRefresh.value = Date.now();
     }
@@ -46,7 +47,6 @@ watch(() => props.kind, () => { query.value = ""; void load(); }, { immediate: t
 watch([targets, () => props.target], async ([items, id]) => {
   const item = items.find((candidate) => candidate.id === id);
   if (!item) return;
-  emit("resolved", item);
   await nextTick();
   list.value?.querySelector('[aria-pressed="true"]')?.scrollIntoView({ block: "nearest" });
 }, { immediate: true });

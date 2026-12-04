@@ -1,13 +1,16 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, ref, watch } from "vue";
 import { EyeOutlined } from "@antdv-next/icons";
-import { formatTime, kindNames, runStatus, savedName, stateColors, type Run } from "../domain/plan";
+import { formatTime, kindNames, runMode, runStatus, savedName, stateColors, type Run } from "../domain/plan";
+import { useTargetDirectory } from "../composables/targetDirectory";
 
 const props = defineProps<{ runs: Run[]; mobile: boolean }>();
 const emit = defineEmits<{ details: [run: Run] }>();
 const pageSize = 12;
+const { prepare, targetName } = useTargetDirectory();
 const runPage = ref(1);
 const visibleRuns = computed(() => props.runs.slice((runPage.value - 1) * pageSize, runPage.value * pageSize));
+watch(visibleRuns, (records) => { void prepare(records); }, { immediate: true });
 const pagination = (current: number) => ({ current, pageSize, showSizeChanger: false, hideOnSinglePage: true });
 const runColumns = [
   { title: "序号", key: "number", width: 62 },
@@ -35,11 +38,11 @@ const runColumns = [
         <template v-else-if="column.key === 'target'">
           <span v-if="record.results.length > 1">{{ record.results.length }} 个子任务</span>
           <template v-else>
-            <span class="target-id">{{ record.target }}</span>
+            <span class="target-id" :title="record.target">{{ targetName(record) }}</span>
             <small class="sub">{{ kindNames[record.kind] }}</small>
           </template>
         </template>
-        <template v-else-if="column.key === 'mode'">{{ record.slot ? "定时" : "手动" }}</template>
+        <template v-else-if="column.key === 'mode'">{{ runMode(record) }}</template>
         <a-tag v-else-if="column.key === 'state'" :color="stateColors[record.state]">{{ runStatus(record) }}</a-tag>
         <a-button v-else-if="column.key === 'actions'" size="small" type="link" aria-label="详情" @click="emit('details', record)">
           <template #icon><EyeOutlined aria-hidden="true" /></template>详情
@@ -55,9 +58,9 @@ const runColumns = [
           <a-tag :color="stateColors[record.state]">{{ runStatus(record) }}</a-tag>
         </div>
         <p class="tile-target">{{ record.results.length > 1 ? record.results.length + " 个子任务"
-          : kindNames[record.kind] + " · " + record.target }}</p>
+          : kindNames[record.kind] + " · " + targetName(record) }}</p>
         <div class="tile-line tile-bottom">
-          <time :datetime="record.queued">{{ formatTime(record.queued) }} · {{ record.slot ? "定时" : "手动" }}</time>
+          <time :datetime="record.queued">{{ formatTime(record.queued) }} · {{ runMode(record) }}</time>
           <a-button size="small" type="link" aria-label="详情" @click="emit('details', record)">
             <template #icon><EyeOutlined aria-hidden="true" /></template>详情
           </a-button>

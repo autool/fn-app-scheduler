@@ -10,6 +10,7 @@
   --selected-edge: light-dark(#b9cef2, #46659a);
   --selected-ink: light-dark(#2453a0, #a9c9ff);
   --icon-bg: light-dark(#e8effb, #2c3b55);
+  --workflow-error: light-dark(#b12d2b, #ff9b98);
   background: var(--canvas);
   color: var(--ink);
 }
@@ -51,6 +52,7 @@ body { margin: 0; }
 .content { min-width: 0; overflow: auto; }
 .page-content { width: 100%; min-width: 0; padding: 26px clamp(16px, 2.4vw, 44px) 30px; }
 .page-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 16px; }
+.page-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
 h1 { margin: 0; font-size: 24px; font-weight: 700; line-height: 1.25; color: var(--ink); }
 h2 { margin: 0 0 10px; font-size: 16px; color: var(--ink); }
 .notice { margin-bottom: 12px; }
@@ -81,7 +83,29 @@ h2 { margin: 0 0 10px; font-size: 16px; color: var(--ink); }
 .row-actions .ant-btn-link { padding-inline: 4px; }
 .table-card .ant-tag { margin-inline-end: 0; }
 .about-card { max-width: 580px; }
-.appearance-card { margin-bottom: 13px; }
+.settings-page, .settings-fields { display: grid; gap: 12px; }
+.settings-card { max-width: 650px; }
+.settings-card h2 { margin-bottom: 12px; }
+.settings-card .settings-fields > p { margin: 0; }
+.settings-card .ant-alert, .settings-card .settings-fields:not(:first-child) { margin-top: 10px; }
+.notification-list { display: grid; gap: 8px; list-style: none; margin: 0; padding: 0; }
+.notification-item { display: grid; gap: 6px; padding: 10px 12px; border: 1px solid var(--edge); border-radius: 10px; }
+.notification-heading, .notification-name, .notification-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.notification-heading { justify-content: space-between; }
+.notification-name { min-width: 0; overflow-wrap: anywhere; }
+.notification-actions { margin-inline-start: auto; }
+.settings-apply { justify-self: start; }
+.glass-controls { display: grid; gap: 9px; padding: 12px; border: 1px solid var(--edge); border-radius: 10px; }
+.glass-controls .field-head, .glass-controls h3 { margin: 0; }
+.glass-controls h3 { font-size: 14px; }
+.glass-color-controls { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.glass-swatch { display: inline-block; width: 12px; height: 12px; border-radius: 50%; }
+.glass-slider { display: grid; grid-template-columns: 75px minmax(0, 1fr) 42px; align-items: center; gap: 8px; }
+.glass-slider output { text-align: right; font-variant-numeric: tabular-nums; }
+.preview-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 12px; }
+.preview-pages { justify-content: flex-end; margin: 12px 0 0; }
+.preview-actions { margin: 0 0 4px; padding-inline-start: 18px; }
+.boot-option { padding-inline: 3px; }
 .about-card p { margin: 0 0 16px; }
 .about-card .about-foot { margin: 13px 0 0; color: var(--muted); }
 .about-brand, .about-detail { display: flex; align-items: center; gap: 8px; }
@@ -137,41 +161,66 @@ h2 { margin: 0 0 10px; font-size: 16px; color: var(--ink); }
 .workflow-form, .workflow-settings, .workflow-section, .workflow-input { display: grid; gap: 12px; min-width: 0; }
 .workflow-form { container-type: inline-size; }
 .workflow-settings { grid-template-columns: minmax(0, 1fr) auto; align-items: end; }
-.workflow-settings > .ant-checkbox-wrapper { min-height: 32px; align-items: center; }
+.workflow-flags { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; min-height: 32px; }
 .workflow-input { gap: 5px; }
-.workflow-input label, .target-editor h3 { font-size: 13px; font-weight: 600; margin: 0; }
-.workflow-grid { display: grid; grid-template-columns: clamp(280px, 34%, 380px) minmax(0, 1fr); align-items: start; gap: 16px; }
+.workflow-input > label, .workflow-input h3, .target-editor h3 { font-size: 13px; font-weight: 600; margin: 0; }
+.workflow-grid { display: grid; grid-template-columns: clamp(252px, 34%, 330px) minmax(0, 1fr); align-items: start; gap: 16px; }
 .workflow-section { align-content: start; border: 1px solid var(--edge); border-radius: 12px; padding: 12px; }
 .workflow-section .field-head, .workflow-section .workflow-hint { margin: 0; }
 .workflow-section .field-head h2 { font-size: 15px; }
+.daily-template { max-width: 570px; }
+.template-times { display: grid; gap: 10px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .target-editor .picker { margin-top: 4px; }
-.workflow-rule { display: grid; gap: 8px; padding: 9px; border: 1px solid var(--edge); border-radius: 9px; }
-.workflow-rule-edit { margin-left: auto; color: var(--muted); }
+.workflow-detail { gap: 15px; }
+.workflow-target-button.ant-btn { display: flex; justify-content: flex-start; min-width: 0; padding-inline: 10px; }
+.workflow-target-button span:first-child { overflow: hidden; text-overflow: ellipsis; }
+.workflow-target-button small { color: var(--muted); }
+.workflow-target-button .anticon { margin-inline-start: auto; }
+.workflow-target-panel { padding: 8px; border: 1px solid var(--edge); border-radius: 8px; }
+.workflow-rule { display: grid; gap: 8px; min-width: 0; padding: 8px; border: 1px solid var(--edge); border-radius: 8px; }
+.workflow-rule-top { display: flex; align-items: center; gap: 6px; }
+.workflow-rule-top .ant-select { width: min(100%, 180px); }
 .workflow-clock-input { width: 116px; }
+.workflow-sr-only { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden; white-space: nowrap; }
 .workflow-number { flex: 0 0 20px; display: grid; place-items: center; min-width: 20px; height: 20px; border-radius: 50%; background: var(--icon-bg); font-size: 11px; color: var(--selected-ink); }
-.workflow-inline, .workflow-times, .workflow-time { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-.workflow-time { flex-wrap: nowrap; }
-.workflow-time .ant-input { min-width: 88px; }
+.workflow-times { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .workflow-wide { width: 100%; }
+.workflow-add-schedule.ant-btn { justify-self: start; padding-inline: 0; }
 .workflow-hint { color: var(--muted); font-size: 12px; }
-.workflow-step-list { display: grid; gap: 5px; list-style: none; margin: 0; padding: 0; max-height: 188px; overflow: auto; }
+.workflow-error, .workflow-step-caption small.workflow-error { color: var(--workflow-error); }
+.workflow-rule.workflow-invalid, .workflow-step.workflow-invalid { border-color: var(--workflow-error); }
+.workflow-step-list { display: grid; gap: 5px; list-style: none; margin: 0; padding: 0; max-height: clamp(186px, 55dvh, 420px); overflow: auto; }
 .workflow-step { display: flex; align-items: center; gap: 4px; border: 1px solid var(--edge); border-radius: 8px; padding: 3px; }
 .workflow-step-active { background: var(--selected); border-color: var(--selected-edge); }
 .workflow-step-select { display: flex; flex: 1; align-items: center; gap: 7px; min-width: 0; padding: 3px; border: 0; background: none; text-align: left; color: var(--ink); cursor: pointer; }
 .workflow-step-caption { min-width: 0; display: grid; line-height: 1.35; }
 .workflow-step-caption > * { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .workflow-step-caption small { color: var(--muted); }
-.workflow-step-controls { display: flex; flex-shrink: 0; }
-.run-step-list, .manual-steps { padding-inline-start: 22px; }
-.run-step { margin-block: 10px; }
-.run-step .ant-tag { margin-inline-start: 8px; }
-@container (max-width: 690px) {
+.workflow-step-controls { display: flex; flex-shrink: 0; align-items: center; }
+.workflow-step-controls .ant-switch { margin-inline-end: 4px; }
+.workflow-input .ant-radio-group { display: flex; flex-wrap: wrap; align-items: center; }
+.manual-steps { display: grid; gap: 4px; padding-inline-start: 22px; margin-block: 10px 0; }
+.run-details { display: grid; gap: 12px; }
+.run-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
+.run-heading h3 { margin: 0; }
+.run-heading .ant-tag { margin-inline-end: 0; flex-shrink: 0; }
+.run-target-id { display: block; color: var(--muted); overflow-wrap: anywhere; }
+.run-facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 130px), 1fr)); gap: 8px 12px; margin: 0; }
+.run-facts dt { color: var(--muted); font-size: 12px; }
+.run-facts dd { margin: 0; font-variant-numeric: tabular-nums; }
+.run-step-list { margin: 0; padding-inline-start: 22px; }
+.run-step { margin-bottom: 8px; padding: 10px; border: 1px solid var(--edge); border-radius: 8px; }
+.run-step .run-facts, .run-reason { margin: 7px 0 0; }
+.run-reason { overflow-wrap: anywhere; }
+@container (max-width: 610px) {
   .workflow-grid { grid-template-columns: minmax(0, 1fr); }
   .workflow-settings { grid-template-columns: minmax(0, 1fr); gap: 4px; }
+  .workflow-step-list { max-height: 210px; }
 }
 .weekdays { display: flex; flex-wrap: wrap; row-gap: 6px; }
 .weekdays > label { margin-inline-end: 7px; }
-.drawer-actions { display: flex; justify-content: flex-end; gap: 8px; }
+.drawer-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; }
+.workflow-footer-error { flex: 1 0 190px; margin-inline-end: auto; overflow-wrap: anywhere; }
 .task-drawer .notice { margin: 11px 0 0; }
 .command-output { margin: 9px 0 14px; }
 .command-output summary { cursor: pointer; }
@@ -185,3 +234,58 @@ h2 { margin: 0 0 10px; font-size: 16px; color: var(--ink); }
   .task-search { flex-grow: 1; }
   .task-drawer .ant-drawer-body, .task-drawer .ant-drawer-footer { padding-inline: 13px; }
 }
+
+/* 透明玻璃随深浅主题独立切换，桌面不提供背景时使用应用自身的渐变。 */
+:root[data-surface=glass] {
+  --glass-base: light-dark(#f8fbff, #162033);
+  --glass-panel: color-mix(in srgb, var(--glass-base) var(--glass-opacity, 76%), transparent);
+  --glass-float: color-mix(in srgb, var(--glass-base) max(83%, var(--glass-opacity, 76%)), transparent);
+  --glass-input: light-dark(rgba(255, 255, 255, .49), rgba(14, 25, 43, .47));
+  --glass-inset: light-dark(rgba(247, 252, 255, .45), rgba(12, 18, 30, .31));
+  --glass-border: light-dark(rgba(98, 131, 173, .28), rgba(164, 192, 231, .20));
+  --glass-line: light-dark(rgba(62, 96, 145, .08), rgba(164, 192, 231, .10));
+  --glass-shadow: light-dark(rgba(44, 76, 121, .14), rgba(3, 8, 18, .45));
+  --glass-tint-a: var(--glass-color-a, light-dark(#c4ddf6, #214263));
+  --glass-tint-b: var(--glass-color-b, light-dark(#dcd2ed, #392e56));
+  background: radial-gradient(ellipse at 8% 9%, var(--glass-tint-a), transparent 56%),
+    radial-gradient(ellipse at 95% 94%, var(--glass-tint-b), transparent 57%), var(--canvas);
+  background-attachment: fixed;
+}
+[data-surface=glass] :is(.shell, .shell .content, .sidebar .ant-menu, .ant-table, .ant-table-container) {
+  background: transparent;
+}
+:root[data-surface=glass] :is(.sidebar, .ant-card, .ant-drawer-section, .ant-modal-container) {
+  background-color: var(--glass-panel);
+  backdrop-filter: blur(var(--glass-blur, 22px)) saturate(1.24);
+  border-color: var(--glass-border);
+}
+[data-surface=glass] :is(.ant-card, .ant-modal-container, .ant-drawer-section) {
+  box-shadow: 0 12px 38px var(--glass-shadow), inset 0 1px 0 var(--glass-border);
+}
+:root[data-surface=glass] :is(.ant-drawer-section, .ant-modal-container) {
+  background-image: radial-gradient(ellipse at top left, color-mix(in srgb, var(--glass-tint-a) 34%, transparent), transparent 58%),
+    radial-gradient(ellipse at bottom right, color-mix(in srgb, var(--glass-tint-b) 30%, transparent), transparent 60%);
+}
+:root[data-surface=glass] :is(.ant-drawer-mask, .ant-modal-mask) {
+  background: rgb(11 20 35 / var(--glass-mask-opacity, .24));
+}
+:root[data-surface=glass] :is(.ant-select-dropdown, .ant-picker-panel-container, .ant-dropdown .ant-dropdown-menu, .ant-popover-inner) {
+  background: var(--glass-float);
+  backdrop-filter: blur(var(--glass-blur, 22px)) saturate(1.24);
+  border-color: var(--glass-border);
+  box-shadow: 0 10px 26px var(--glass-shadow), inset 0 1px 0 var(--glass-border);
+}
+[data-surface=glass] :is(.ant-drawer-section, .ant-modal-container, .settings-card)
+  :is(.ant-input, .ant-input-affix-wrapper, .ant-input-number, .ant-select, .ant-select-selector, .ant-picker, .ant-btn-default) {
+  background: var(--glass-input);
+  border-color: var(--glass-border);
+}
+[data-surface=glass] :is(.ant-input-affix-wrapper .ant-input, .ant-select .ant-select-selector, .ant-picker input) {
+  background: transparent;
+}
+[data-surface=glass] :is(.workflow-section, .workflow-rule, .workflow-target-panel, .run-step) {
+  border-color: var(--glass-border);
+  background: var(--glass-inset);
+}
+[data-surface=glass] :is(.ant-modal-header, .ant-modal-footer) { background: transparent; }
+[data-surface=glass] .ant-table-thead > tr > th { background: var(--glass-line); }

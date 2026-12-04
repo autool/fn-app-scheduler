@@ -2,120 +2,94 @@
 import { computed, ref, watch } from "vue";
 import { CheckOutlined } from "@antdv-next/icons";
 import { saveTask } from "../api/planner";
-import { savedName, type ScheduleTrigger, type Task } from "../domain/plan";
-import { newStep, newTrigger, type StepDraft, type TriggerDraft } from "../domain/workflow-draft";
-import ScheduleEditor from "./ScheduleEditor.vue";
+import { savedName, type Task } from "../domain/plan";
+import { buildSchedule, canRecoverDaily, dailyTemplateSteps, firstDraftIssue, loadSteps, newStep,
+  type DailyTemplateDraft, type DraftIssue, type StepDraft } from "../domain/workflow-draft";
+import DailyTemplate from "./DailyTemplate.vue";
 import StepsEditor from "./StepsEditor.vue";
 
-const props = defineProps<{ open: boolean; task: Task | null }>();
+const props = defineProps<{ open: boolean; task: Task | null; daily: boolean; copying: boolean }>();
 const emit = defineEmits<{ "update:open": [value: boolean]; saved: [] }>();
 const editorOpen = computed({ get: () => props.open, set: (value: boolean) => emit("update:open", value) });
 const name = ref("");
 const enabled = ref(true);
-const triggers = ref<TriggerDraft[]>([]);
+const manual = ref(false);
+const resumeOnBoot = ref(false);
 const steps = ref<StepDraft[]>([]);
 const selectedKey = ref(0);
-const selectedRuleId = ref("");
+const stepEditor = ref<InstanceType<typeof StepsEditor> | null>(null);
+const templateEditor = ref<InstanceType<typeof DailyTemplate> | null>(null);
+const useTemplate = ref(false);
+const template = ref<DailyTemplateDraft>({ kind: "app", target: "", label: "", start: "", stop: "" });
 const saving = ref(false);
+const submitted = ref(false);
 const editorError = ref("");
-const referenced = computed(() => new Set(steps.value.flatMap((step) => step.trigger_ids)));
-const hasTargets = computed(() => steps.value.every((step) => step.target));
-const activeRule = computed(() => triggers.value.find((rule) => rule.id === selectedRuleId.value));
-let scheduleSerial = 0;
-let scheduleKeys = new Set<string>();
+const draftSteps = computed(() => useTemplate.value ? dailyTemplateSteps(template.value) : steps.value);
+const canRecover = computed(() => !manual.value && canRecoverDaily(draftSteps.value));
+const issue = computed<DraftIssue | undefined>(() => {
+  if (!submitted.value) return;
+  const issue = firstDraftIssue(draftSteps.value, !manual.value);
+  if (!useTemplate.value) return issue;
+  if (issue) return { ...issue, message: issue.field === "target" ? "请选择应用或容器"
+    : issue.step === 1 ? "请填写启动时间" : "请填写停止时间" };
+  if (template.value.start === template.value.stop) {
+    return { step: 2, field: "schedule", message: "启动时间和停止时间应分开设置" };
+  }
+});
 let stepSerial = 0;
-
-function nextScheduleId(prefix: "rule" | "time"): string {
-  let id: string;
-  do { id = prefix + "-" + ++scheduleSerial; } while (scheduleKeys.has(id));
-  scheduleKeys.add(id);
-  return id;
-}
-
-function addRule() {
-  const id = nextScheduleId("rule");
-  triggers.value.push(newTrigger(id, nextScheduleId("time")));
-  selectedRuleId.value = id;
-}
 
 function addStep() {
   const current = steps.value.find((step) => step.key === selectedKey.value);
-  const step = newStep(++stepSerial);
-  if (current) Object.assign(step, { kind: current.kind, target: current.target, label: current.label,
-    trigger_ids: [...current.trigger_ids] });
+  const step = newStep(++stepSerial, current);
   steps.value.push(step);
   selectedKey.value = step.key;
 }
 
-function setStepTime(clock: string) {
-  const rule = activeRule.value;
-  const step = steps.value.find((item) => item.key === selectedKey.value);
-  if (!step || !rule || !("times" in rule)) return;
-  const previous = step.trigger_ids.length === 1 ? rule.time_ids.indexOf(step.trigger_ids[0]) : -1;
-  const shared = previous >= 0 && steps.value.some((item) => item !== step && (
-    !item.trigger_ids.length || item.trigger_ids.includes(rule.id) || item.trigger_ids.includes(rule.time_ids[previous])
-  ));
-  let index = rule.times.indexOf(clock);
-  if (index >= 0) {
-    step.trigger_ids = [rule.time_ids[index]];
-    if (previous >= 0 && previous !== index && !shared) {
-      rule.times.splice(previous, 1);
-      rule.time_ids.splice(previous, 1);
-    }
-    editorError.value = "";
-    return;
-  }
-  // 单独使用的时间可以直接改；共享时间保留给原有子任务。
-  index = previous >= 0 && !shared ? previous : rule.times.indexOf("");
-  if (index < 0) {
-    if (rule.times.length >= 12) {
-      editorError.value = "每条规则最多设置 12 个时间";
-      return;
-    }
-    index = rule.times.length;
-    rule.time_ids.push(nextScheduleId("time"));
-  }
-  rule.times[index] = clock;
-  step.trigger_ids = [rule.time_ids[index]];
-  editorError.value = "";
-}
-
-watch(() => [props.open, props.task] as const, ([open, task]) => {
+watch(() => [props.open, props.task, props.daily, props.copying] as const, ([open, task, daily, copying]) => {
   if (!open) return;
   editorError.value = "";
-  // 克隆规则及子任务，取消编辑时不会改变任务列表中的数据。
-  name.value = task ? savedName(task, "") : "";
-  enabled.value = task?.enabled ?? true;
-  const savedRules: ScheduleTrigger[] = task ? JSON.parse(JSON.stringify(task.triggers)) : [];
-  scheduleSerial = 0;
-  scheduleKeys = new Set(savedRules.flatMap((rule) => [rule.id, ...("times" in rule ? rule.time_ids ?? [] : [])]));
-  // 旧任务只有时钟值。编辑时补充标识，改时间或排序后仍可保留绑定。
-  triggers.value = savedRules.map((rule) => "times" in rule
-    ? { ...rule, time_ids: rule.time_ids ?? rule.times.map(() => nextScheduleId("time")) }
-    : rule);
-  selectedRuleId.value = triggers.value[0]?.id ?? "";
-  steps.value = task?.steps.map((step) => ({
-    ...step, trigger_ids: [...step.trigger_ids], key: ++stepSerial, label: step.target
-  })) ?? [];
-  selectedKey.value = steps.value[0]?.key ?? 0;
-  if (!task) {
-    addRule();
-    addStep();
-  }
+  submitted.value = false;
+  useTemplate.value = !task && daily;
+  template.value = { kind: "app", target: "", label: "", start: "", stop: "" };
+  name.value = task ? copying ? savedName(task).slice(0, 57) + " 副本" : savedName(task, "") : "";
+  enabled.value = copying ? false : task?.enabled ?? true;
+  resumeOnBoot.value = task?.resume_on_boot ?? false;
+  manual.value = Boolean(task && !task.triggers.length);
+  steps.value = task ? loadSteps(task.triggers, task.steps) : [newStep(1)];
+  stepSerial = steps.value.length;
+  selectedKey.value = steps.value[0].key;
 }, { immediate: true });
 
+function editTemplateSteps() {
+  steps.value = dailyTemplateSteps(template.value);
+  selectedKey.value = steps.value[0].key;
+  stepSerial = steps.value.length;
+  submitted.value = false;
+  useTemplate.value = false;
+}
+
 async function save() {
-  if (saving.value || !hasTargets.value) return;
-  saving.value = true;
+  if (saving.value) return;
+  submitted.value = true;
   editorError.value = "";
+  if (issue.value) {
+    await (useTemplate.value ? templateEditor.value : stepEditor.value)?.revealIssue(issue.value);
+    return;
+  }
+  const schedule = buildSchedule(draftSteps.value, !manual.value);
+  if (schedule.triggers.length > 12) {
+    editorError.value = "每条计划最多可安排 12 组执行周期，请合并相近的周期或减少时间";
+    return;
+  }
+  saving.value = true;
   try {
-    const first = steps.value[0];
+    const first = draftSteps.value[0];
     await saveTask({
       name: name.value.trim() || (first.label || first.target).slice(0, 60),
       enabled: enabled.value,
-      triggers: triggers.value,
-      steps: steps.value.map(({ kind, target, action, trigger_ids }) => ({ kind, target, action, trigger_ids }))
-    }, props.task?.id);
+      resume_on_boot: resumeOnBoot.value && canRecover.value,
+      ...schedule,
+    }, props.copying ? undefined : props.task?.id);
     editorOpen.value = false;
     emit("saved");
   } catch (error: unknown) {
@@ -127,28 +101,38 @@ async function save() {
 </script>
 
 <template>
-<a-drawer v-model:open="editorOpen" root-class="task-drawer" size="min(100vw, clamp(880px, 82vw, 1240px))"
-  :title="task ? '编辑任务' : '新建任务'" :mask="{ closable: !saving }" :closable="!saving" :keyboard="!saving">
+<a-drawer v-model:open="editorOpen" root-class="task-drawer"
+  :size="useTemplate ? 'min(100vw, 610px)' : 'min(100vw, clamp(820px, 74vw, 1100px))'"
+  :title="copying ? '复制计划' : task ? '编辑任务' : useTemplate ? '每天启停' : '新建任务'"
+  :mask="{ closable: !saving }" :closable="!saving" :keyboard="!saving">
   <a-form v-if="open" layout="vertical" class="workflow-form" @finish="save">
     <div class="workflow-settings">
       <div class="workflow-input">
         <label for="task-name">任务名称</label>
-        <a-input id="task-name" v-model:value="name" :maxlength="60" placeholder="留空时使用第一个目标的名称" />
+        <a-input id="task-name" v-model:value="name" :maxlength="60" placeholder="选填，默认使用第一个应用或容器的名称" />
       </div>
-      <a-checkbox v-model:checked="enabled">启用计划</a-checkbox>
+      <div class="workflow-flags">
+        <a-checkbox v-if="!useTemplate" v-model:checked="manual">仅手动执行</a-checkbox>
+        <a-checkbox v-model:checked="enabled">启用计划</a-checkbox>
+      </div>
     </div>
-    <div class="workflow-grid">
-      <ScheduleEditor v-model="triggers" v-model:selected-id="selectedRuleId" :referenced="referenced"
-        :new-time-id="() => nextScheduleId('time')" @add="addRule" />
-      <StepsEditor v-model="steps" v-model:selected-key="selectedKey" :triggers="triggers"
-        :active-rule="activeRule" @add="addStep" @set-time="setStepTime" />
+    <DailyTemplate v-if="useTemplate" ref="templateEditor" v-model="template" :issue="issue" />
+    <StepsEditor v-else ref="stepEditor" v-model="steps" v-model:selected-key="selectedKey"
+      :automatic="!manual" :issue="issue" @add="addStep" />
+    <div v-if="canRecover || resumeOnBoot" class="workflow-input boot-option">
+      <a-checkbox :checked="resumeOnBoot && canRecover" :disabled="!canRecover"
+        @update:checked="(value) => resumeOnBoot = Boolean(value)">开机后恢复当前时段</a-checkbox>
+      <small class="workflow-hint">{{ canRecover ? 'NAS 重启后按当前时段启动或停止目标。' : '需要同一目标的每天启动和每天停止各一条。' }}</small>
     </div>
-    <a-alert v-if="editorError" class="notice" :message="editorError" type="error" show-icon />
   </a-form>
   <template #footer>
     <div class="drawer-actions">
+      <div v-if="issue || editorError" class="workflow-footer-error workflow-error" role="alert">
+        {{ issue?.message || editorError }}
+      </div>
+      <a-button v-if="useTemplate" type="link" :disabled="saving" @click="editTemplateSteps">编辑子任务</a-button>
       <a-button :disabled="saving" @click="editorOpen = false">取消</a-button>
-      <a-button type="primary" :disabled="!hasTargets" :loading="saving" @click="save">
+      <a-button type="primary" :loading="saving" @click="save">
         <template #icon><CheckOutlined aria-hidden="true" /></template>保存任务
       </a-button>
     </div>

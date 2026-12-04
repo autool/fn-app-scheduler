@@ -1,4 +1,29 @@
-import type { DashboardState, PlanDraft, Target, TargetKind, TaskAction } from "../domain/plan";
+import type { DashboardState, PlanDraft, PreviewPage, Target, TargetKind, TaskAction, TimingAction } from "../domain/plan";
+
+export interface PlanBackup {
+  format: "fn-app-scheduler";
+  version: 1;
+  plans: PlanDraft[];
+}
+
+export interface BackupPreview {
+  count: number;
+  missing: { kind: TargetKind; target: string }[];
+  available: Partial<Record<TargetKind, Target[]>>;
+}
+
+export type NotificationChannel = "off" | "webhook";
+export interface NotificationDestination {
+  id: number;
+  name: string;
+  enabled: boolean;
+  provider: "feishu" | "dingtalk" | "wecom";
+  last: { ok: boolean; message: string; at: string } | null;
+}
+export interface NotificationSettings {
+  channel: NotificationChannel;
+  destinations: NotificationDestination[];
+}
 
 const apiRoot = "/app/fn-app-scheduler/api/";
 
@@ -22,6 +47,39 @@ export function getDashboard() {
   return request<DashboardState>("state");
 }
 
+export function getNotifications() {
+  return request<NotificationSettings>("notifications");
+}
+
+export function saveNotifications(channel: NotificationChannel) {
+  return request<NotificationSettings>("notifications", { channel });
+}
+
+const destinationsPath = "notifications/destinations";
+
+export function saveNotificationDestination(id: number | undefined, data: { name: string; url: string; secret: string }) {
+  return request<NotificationSettings>(id === undefined ? destinationsPath : `${destinationsPath}/${id}/edit`, data);
+}
+
+export function changeNotificationDestination(id: number, action: "enabled" | "test" | "remove", enabled?: boolean) {
+  return request<NotificationSettings>(`${destinationsPath}/${id}/${action}`, { enabled });
+}
+
+export function getPreview(start?: string, after?: string) {
+  const query = new URLSearchParams();
+  if (start) query.set("start", start);
+  if (after) query.set("after", after);
+  return request<PreviewPage>("preview?" + query.toString());
+}
+
+export function inspectBackup(backup: PlanBackup) {
+  return request<BackupPreview>("plans/import/preview", backup);
+}
+
+export function importBackup(backup: PlanBackup) {
+  return request<{ count: number }>("plans/import", backup);
+}
+
 export async function getTargets(kind: TargetKind): Promise<Target[]> {
   const result = await request<{ ok: true; items: Target[] } | { ok: false; message: string }>("targets/" + kind);
   if (!result.ok) throw new Error(result.message);
@@ -43,6 +101,10 @@ export function saveTask(task: PlanDraft, id?: number) {
 
 export function updateEnabled(id: number, enabled: boolean) {
   return request<{ id: number }>("tasks/" + id + "/enabled", { enabled });
+}
+
+export function setTiming(id: number, action: TimingAction, until?: string) {
+  return request<{ id: number }>("tasks/" + id + "/timing", { action, until });
 }
 
 export function performAction(id: number, action: TaskAction, triggerId?: string) {

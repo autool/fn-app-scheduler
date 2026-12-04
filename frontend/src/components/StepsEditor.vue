@@ -1,38 +1,40 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
-import { ArrowDownOutlined, ArrowUpOutlined, DeleteOutlined, OrderedListOutlined,
+import { computed, nextTick, ref, watch } from "vue";
+import { ArrowDownOutlined, ArrowUpOutlined, DeleteOutlined, DownOutlined, OrderedListOutlined,
   PlayCircleOutlined, PlusOutlined, StopOutlined, SyncOutlined, DownloadOutlined } from "@antdv-next/icons";
-import { actionNames, executionOptions, kindNames, ruleLabel, type PlanAction, type ScheduleTrigger, type Target } from "../domain/plan";
-import type { StepDraft } from "../domain/workflow-draft";
+import { actionNames, kindNames, type PlanAction, type Target, type TargetKind } from "../domain/plan";
+import { copySchedule, issueWithSchedule, scheduleText, type DraftIssue, type StepDraft } from "../domain/workflow-draft";
+import ScheduleEditor from "./ScheduleEditor.vue";
 import TargetPicker from "./TargetPicker.vue";
 
-const props = defineProps<{ triggers: ScheduleTrigger[]; activeRule?: ScheduleTrigger }>();
+const props = defineProps<{ automatic: boolean; issue?: DraftIssue }>();
 const steps = defineModel<StepDraft[]>({ required: true });
 const selectedKey = defineModel<number>("selectedKey", { required: true });
-const emit = defineEmits<{ add: []; setTime: [clock: string] }>();
-const active = computed(() => steps.value.find((step) => step.key === selectedKey.value));
-const options = computed(() => executionOptions(props.triggers));
-const labels = computed(() => new Map(options.value.map((item) => [item.value, item.label])));
-const clockInput = ref("");
-const validClock = computed(() => /^(?:[01][0-9]|2[0-3]):[0-5][0-9]$/.test(clockInput.value));
-watch([selectedKey, () => props.activeRule?.id], () => { clockInput.value = ""; });
+const emit = defineEmits<{ add: [] }>();
+const panel = ref<HTMLElement | null>(null);
+const showTargets = ref(false);
+const activeIndex = computed(() => steps.value.findIndex((step) => step.key === selectedKey.value));
+const active = computed(() => steps.value[activeIndex.value]);
+const previous = computed(() => steps.value[activeIndex.value - 1]);
+const canReuseTime = computed(() => {
+  const schedule = active.value?.schedules[0];
+  return active.value?.schedules.length === 1 && schedule && "times" in schedule && schedule.times.every((time) => !time)
+    && previous.value?.schedules.every((rule) => !issueWithSchedule(rule));
+});
+const activeIssue = computed(() => props.issue?.step === selectedKey.value ? props.issue : undefined);
 const targetKinds = [
   { value: "app", label: kindNames.app },
   { value: "container", label: kindNames.container },
 ];
-const icons = { start: PlayCircleOutlined, stop: StopOutlined, pull: DownloadOutlined, rebuild: SyncOutlined };
+const icons = { start: PlayCircleOutlined, stop: StopOutlined, pull: DownloadOutlined,
+  rebuild: SyncOutlined, update: SyncOutlined };
 const actions = computed<PlanAction[]>(() =>
-  active.value?.kind === "container" ? ["start", "stop", "pull", "rebuild"] : ["start", "stop"]);
+  active.value?.kind === "container" ? ["start", "stop", "pull", "rebuild", "update"] : ["start", "stop"]);
+
+watch(selectedKey, () => { showTargets.value = false; });
 
 function timeSummary(step: StepDraft) {
-  if (step.trigger_ids.length) return step.trigger_ids.map((id) => labels.value.get(id) ?? "已移除时间").join("、");
-  return props.triggers.length ? "所有时间" : "手动执行";
-}
-
-function confirmClock() {
-  if (!validClock.value) return;
-  emit("setTime", clockInput.value);
-  clockInput.value = "";
+  return props.automatic ? step.schedules.map(scheduleText).join(" · ") : "仅手动执行";
 }
 
 function move(index: number, direction: -1 | 1) {
@@ -51,68 +53,117 @@ function changeKind(kind: string) {
   const step = active.value;
   if (!step || (kind !== "app" && kind !== "container") || step.kind === kind) return;
   Object.assign(step, { kind, target: "", label: "" });
-  if (kind === "app" && !actions.value.includes(step.action)) step.action = "start";
+  if (kind === "app" && step.action !== "start" && step.action !== "stop") step.action = "start";
 }
 
 function selectTarget(target: Target) {
-  if (active.value) Object.assign(active.value, { target: target.id, label: target.label });
+  if (!active.value) return;
+  Object.assign(active.value, { target: target.id, label: target.label });
+  showTargets.value = false;
+  void nextTick(() => panel.value?.querySelector<HTMLElement>(".workflow-target-button")?.focus({ preventScroll: true }));
 }
+
+function resolveTargets(kind: TargetKind, targets: Target[]) {
+  const labels = new Map(targets.map(({ id, label }) => [id, label]));
+  for (const step of steps.value) {
+    if (step.kind === kind) step.label = labels.get(step.target) ?? step.label;
+  }
+}
+
+function reuseTime() {
+  if (active.value && previous.value) active.value.schedules = previous.value.schedules.map(copySchedule);
+}
+
+async function revealIssue(issue: DraftIssue) {
+  selectedKey.value = issue.step;
+  await nextTick();
+  if (issue.field === "target") showTargets.value = true;
+  await nextTick();
+  const field = panel.value?.querySelector<HTMLElement>(
+    issue.field === "target" ? ".picker input" : ".workflow-invalid input, .workflow-invalid .ant-select",
+  );
+  (field ?? panel.value)?.scrollIntoView({ block: "nearest" });
+  field?.focus({ preventScroll: true });
+}
+
+defineExpose({ revealIssue });
 </script>
 
 <template>
-  <section class="workflow-section" aria-label="子任务设置">
-    <div class="field-head">
-      <h2><OrderedListOutlined aria-hidden="true" /> 子任务</h2>
-      <a-button size="small" :disabled="steps.length >= 16" @click="emit('add')">
-        <template #icon><PlusOutlined aria-hidden="true" /></template>添加子任务
-      </a-button>
-    </div>
-    <ol class="workflow-step-list" aria-label="子任务顺序">
-      <li v-for="(step, index) in steps" :key="step.key" class="workflow-step"
-        :class="{ 'workflow-step-active': step.key === selectedKey }">
-        <button type="button" class="workflow-step-select" :aria-pressed="step.key === selectedKey"
-          @click="selectedKey = step.key">
-          <span class="workflow-number">{{ index + 1 }}</span>
-          <component :is="icons[step.action]" aria-hidden="true" />
-          <span class="workflow-step-caption">
-            <strong>{{ actionNames[step.action] }}</strong>
-            <small>{{ step.label || step.target || '选择目标' }} · {{ timeSummary(step) }}</small>
-          </span>
-        </button>
-        <div class="workflow-step-controls">
-          <a-button type="text" size="small" :disabled="index === 0" :aria-label="'上移子任务 ' + (index + 1)"
-            @click="move(index, -1)"><template #icon><ArrowUpOutlined aria-hidden="true" /></template></a-button>
-          <a-button type="text" size="small" :disabled="index === steps.length - 1" :aria-label="'下移子任务 ' + (index + 1)"
-            @click="move(index, 1)"><template #icon><ArrowDownOutlined aria-hidden="true" /></template></a-button>
-          <a-button type="text" size="small" danger :disabled="steps.length === 1" :aria-label="'删除子任务 ' + (index + 1)"
-            @click="remove(index)"><template #icon><DeleteOutlined aria-hidden="true" /></template></a-button>
-        </div>
-      </li>
-    </ol>
-    <p v-if="steps.length > 1" class="workflow-hint">同一时间的子任务从上到下执行，失败后停止后续步骤。</p>
-    <template v-if="active">
-      <a-segmented block :value="active.kind" :options="targetKinds" aria-label="目标类型" @change="changeKind" />
+  <div class="workflow-grid">
+    <section class="workflow-section" aria-label="子任务清单">
+      <div class="field-head">
+        <h2><OrderedListOutlined aria-hidden="true" /> 子任务</h2>
+        <a-button size="small" :disabled="steps.length >= 16" @click="emit('add')">
+          <template #icon><PlusOutlined aria-hidden="true" /></template>添加子任务
+        </a-button>
+      </div>
+      <ol class="workflow-step-list" aria-label="子任务顺序">
+        <li v-for="(step, index) in steps" :key="step.key" class="workflow-step"
+          :class="{ 'workflow-step-active': step.key === selectedKey, 'workflow-invalid': step.key === issue?.step }">
+          <button type="button" class="workflow-step-select" :aria-pressed="step.key === selectedKey"
+            @click="selectedKey = step.key">
+            <span class="workflow-number">{{ index + 1 }}</span>
+            <span class="workflow-step-caption">
+              <strong><component :is="icons[step.action]" aria-hidden="true" /> {{ actionNames[step.action] }}
+                <span v-if="step.target">{{ step.label || step.target }}</span>
+              </strong>
+              <small>{{ timeSummary(step) }}</small>
+              <small v-if="!step.enabled">已停用</small>
+              <small v-if="!step.target" class="workflow-error">未选应用或容器</small>
+            </span>
+          </button>
+          <div class="workflow-step-controls">
+            <a-switch v-model:checked="step.enabled" size="small" :aria-label="'启用子任务 ' + (index + 1)" />
+            <a-button type="text" size="small" :disabled="index === 0" :aria-label="'上移子任务 ' + (index + 1)"
+              @click="move(index, -1)"><template #icon><ArrowUpOutlined aria-hidden="true" /></template></a-button>
+            <a-button type="text" size="small" :disabled="index === steps.length - 1" :aria-label="'下移子任务 ' + (index + 1)"
+              @click="move(index, 1)"><template #icon><ArrowDownOutlined aria-hidden="true" /></template></a-button>
+            <a-button type="text" size="small" danger :disabled="steps.length === 1" :aria-label="'删除子任务 ' + (index + 1)"
+              @click="remove(index)"><template #icon><DeleteOutlined aria-hidden="true" /></template></a-button>
+          </div>
+        </li>
+      </ol>
+      <p v-if="steps.length > 1" class="workflow-hint">同一时间的子任务从上到下执行，失败后跳过后续动作。</p>
+    </section>
+
+    <section v-if="active" ref="panel" class="workflow-section workflow-detail" aria-label="子任务设置">
+      <div class="field-head">
+        <h2>子任务 {{ activeIndex + 1 }}</h2>
+      </div>
       <div class="workflow-input">
-        <label>动作</label>
+        <h3>应用或容器</h3>
+        <a-button class="workflow-target-button" :danger="activeIssue?.field === 'target'"
+          :aria-expanded="showTargets" @click="showTargets = !showTargets">
+          <span>{{ active.target ? (active.label || active.target) : '选择应用或容器' }}</span>
+          <small v-if="active.target">{{ kindNames[active.kind] }}</small>
+          <DownOutlined aria-hidden="true" />
+        </a-button>
+        <small v-if="activeIssue?.field === 'target'" class="workflow-error">请选择应用或容器</small>
+        <div v-show="showTargets" class="workflow-input workflow-target-panel">
+          <a-segmented block :value="active.kind" :options="targetKinds" aria-label="目标类型" @change="changeKind" />
+          <TargetPicker :kind="active.kind" :target="active.target" @select="selectTarget" @loaded="resolveTargets" />
+        </div>
+      </div>
+      <div class="workflow-input">
+        <h3>动作</h3>
         <a-radio-group v-model:value="active.action" button-style="solid">
           <a-radio-button v-for="action in actions" :key="action" :value="action">{{ actionNames[action] }}</a-radio-button>
         </a-radio-group>
         <small v-if="active.action === 'rebuild'" class="workflow-hint">
-          支持已停止、能读取原配置的单实例 Compose 容器。重建后由「启动」子任务启动。
+          需要先停止容器，并能读取单实例 Compose 原配置。重建后通过「启动」子任务启动。
+        </small>
+        <small v-if="active.action === 'update'" class="workflow-hint">
+          先拉取镜像。有变化时重建单实例 Compose 服务，并恢复容器原来的运行或停止状态。
         </small>
       </div>
-      <div v-if="triggers.length" class="workflow-input">
-        <label>执行时间</label>
-        <a-select v-model:value="active.trigger_ids" mode="multiple" :options="options" allow-clear
-          placeholder="所有时间，可选指定时间" aria-label="子任务使用的时间" class="workflow-wide" />
-        <div v-if="activeRule && 'times' in activeRule" class="workflow-inline">
-          <a-input v-model:value="clockInput" type="time" aria-label="为子任务设定时间"
-            class="workflow-clock-input" @press-enter.prevent="confirmClock" />
-          <a-button :disabled="!validClock" size="small" @click="confirmClock">设为执行时间</a-button>
-          <small class="workflow-hint">规则 {{ triggers.indexOf(activeRule) + 1 }} · {{ ruleLabel(activeRule) }}</small>
-        </div>
-      </div>
-      <TargetPicker :kind="active.kind" :target="active.target" @select="selectTarget" @resolved="selectTarget" />
-    </template>
-  </section>
+      <template v-if="automatic">
+        <ScheduleEditor :key="active.key" v-model="active.schedules" :invalid-index="activeIssue?.schedule">
+          <a-button v-if="canReuseTime" type="link" size="small" class="workflow-add-schedule" @click="reuseTime">
+            沿用上一条的时间
+          </a-button>
+        </ScheduleEditor>
+      </template>
+    </section>
+  </div>
 </template>

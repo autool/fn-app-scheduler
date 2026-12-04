@@ -11,6 +11,7 @@ import sys
 from email.message import Message
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 
 PACKAGE = Path(__file__).parent / "fn-app-scheduler"
 
@@ -50,6 +51,22 @@ class PowerPlanTest(unittest.TestCase):
         self.assertEqual(seen, [("container", "stop", "backup")])
         self.assertEqual(resumed.snapshot()["runs"][0]["state"], "success")
 
+    def test_execution_details_store_step_timing_exit_code_and_skip_reason(self):
+        workflow = {"name": "两步", "enabled": True, "triggers": [], "steps": [
+            {"kind": "container", "target": "backup", "action": "stop"},
+            {"kind": "container", "target": "backup", "action": "start"},
+        ]}
+        task_id = self.plan.save(workflow, "1000")
+        self.plan.manual(task_id, "1000")
+        self.assertTrue(self.plan.run_one(lambda *_: (False, "docker failure", 126)))
+        run = self.server.Plan(self.db).snapshot()["runs"][0]
+        self.assertTrue(run["started_at"] and run["finished_at"])
+        self.assertGreaterEqual(run["elapsed_ms"], 0)
+        self.assertEqual(run["results"][0]["exit_code"], 126)
+        self.assertTrue(run["results"][0]["started_at"] and run["results"][0]["finished_at"])
+        self.assertEqual(run["results"][1]["state"], "skipped")
+        self.assertIn("失败", run["results"][1]["message"])
+
     def test_disabled_wrong_day_and_unconfirmed_run(self):
         task = self.plan.save(self.data | {"enabled": False}, "1000")
         self.plan.tick(dt.datetime(2026, 11, 30, 23, 5))
@@ -74,6 +91,133 @@ class PowerPlanTest(unittest.TestCase):
         self.assertIsNotNone(self.plan.snapshot()["tasks"][0]["last_run"])
         self.plan.set_enabled(task, True)
         self.assertIsNotNone(self.plan.snapshot()["tasks"][0]["next_run"])
+
+    def test_skip_and_pause_use_nas_time_and_survive_service_restart(self):
+        task_id = self.plan.save(self.data, "1000")
+        monday = dt.datetime(2026, 11, 30, 23, 4).astimezone()
+        self.plan.set_timing(task_id, "skip", None, monday)
+        plan = self.server.Plan(self.db)
+        plan.tick(monday.replace(minute=5))
+        self.assertEqual(plan.snapshot()["runs"], [])
+        self.assertTrue(self.server.next_scheduled(plan.tasks[0], monday, set()).startswith("2026-12-02T23:05"))
+        plan.set_timing(task_id, "pause", "2026-12-02T23:06", monday)
+        self.assertTrue(self.server.next_scheduled(plan.tasks[0], monday, set()).startswith("2026-12-07T23:05"))
+        plan.manual(task_id, "1000")
+        self.assertTrue(plan.run_one(lambda *args: (True, "OK")))
+
+    def test_preview_flags_opposing_actions_across_tasks(self):
+        self.plan.save(self.data, "1000")
+        self.plan.save(self.data | {"name": "启动备份", "action": "start"}, "1000")
+        before = dt.datetime(2026, 11, 30, 23, 4).astimezone()
+        page = self.plan.preview(before, None)
+        self.assertEqual(len(page["events"]), 2)
+        self.assertEqual([row["conflicts"] for row in page["events"]], [["backup"], ["backup"]])
+
+    def test_boot_reconciles_daily_window_once_per_machine_boot(self):
+        steps = [{"kind": "container", "target": "backup", "action": action, "trigger_ids": [key]}
+                 for action, key in (("start", "noon"), ("stop", "night"))]
+        data = {"name": "备份", "enabled": True, "resume_on_boot": True, "steps": steps,
+                "triggers": [{"id": "daily", "type": "weekly", "days": list(range(7)),
+                              "times": ["12:00", "22:00"], "time_ids": ["noon", "night"]}]}
+        self.plan.save(data, "1000")
+        when = dt.datetime(2026, 12, 7, 23).astimezone()
+        self.plan.recover_on_boot("fixture-boot", when)
+        seen = []
+        self.assertTrue(self.plan.run_one(lambda *args: (seen.append(args) or True, "OK")))
+        self.assertEqual(seen, [("container", "stop", "backup")])
+        resumed = self.server.Plan(self.db)
+        resumed.recover_on_boot("fixture-boot", when)
+        self.assertFalse(resumed.run_one(lambda *args: (False, "duplicate")))
+
+    def test_interval_preview_pages_without_repeating_time(self):
+        self.plan.save({"name": "检查", "enabled": True, "triggers": [{"id": "i", "type": "interval", "minutes": 1}],
+                        "steps": [{"kind": "container", "target": "demo", "action": "start"}]}, "1000")
+        now = dt.datetime(2026, 11, 30, 12).astimezone()
+        first = self.plan.preview(now, None)
+        self.assertEqual(len(first["events"]), 200)
+        second = self.plan.preview(now, dt.datetime.fromisoformat(first["next"]))
+        self.assertEqual(len(second["events"]), 200)
+        self.assertGreater(second["events"][0]["at"], first["events"][-1]["at"])
+
+    def test_backup_checks_missing_targets_and_imports_disabled(self):
+        from plan_backup import inspect_backup
+        raw = {"format": "fn-app-scheduler", "version": 1, "plans": [{
+            "name": "备用任务", "enabled": True, "triggers": [],
+            "steps": [{"kind": "container", "target": "old", "action": "stop"}],
+        }]}
+
+        def installed(kind):
+            return {"ok": True, "items": [{"id": "new", "label": "新目标"}]}
+
+        _, preview = inspect_backup(raw, installed)
+        self.assertEqual(preview["missing"], [{"kind": "container", "target": "old"}])
+        raw["plans"][0]["steps"][0]["target"] = "new"
+        plans, preview = inspect_backup(raw, installed)
+        self.assertEqual(preview["missing"], [])
+        self.plan.import_plans(plans, "1000")
+        task = self.plan.snapshot()["tasks"][0]
+        self.assertFalse(task["enabled"])
+        self.assertEqual(task["steps"][0]["target"], "new")
+
+    def test_notifications_require_explicit_channel_and_no_credentials_in_status(self):
+        self.assertEqual(self.plan.notification_status()["channel"], "off")
+        self.plan.save_destination({"name": "企业微信", "url": "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=test-only"})
+        self.plan.save_destination({"name": "钉钉", "url": "https://oapi.dingtalk.com/robot/send?access_token=test-token",
+                                    "secret": "test-secret"})
+        self.assertEqual(self.plan.active_destinations(), ())
+        self.plan.save_notifications({"channel": "webhook"})
+        self.assertEqual(len(self.plan.active_destinations()), 2)
+        identifier = self.plan.active_destinations()[0].id
+        self.plan.change_destination(identifier, "enabled", {"enabled": False})
+        self.plan.save_destination({"name": "改名"}, identifier)
+        self.assertEqual([item.hook.provider for item in self.plan.active_destinations()], ["dingtalk"])
+        self.assertNotIn("test-only", json.dumps(self.plan.notification_status()))
+        self.assertNotIn("test-secret", json.dumps(self.plan.notification_status()))
+        task_id = self.plan.save(self.data, "1000")
+        with patch.object(self.plan.notifications, "offer") as offer:
+            self.plan.manual(task_id, "1000")
+            self.plan.run_one(lambda *_: (False, "fixture failure"))
+            offer.assert_called_once()
+            self.assertEqual([item.name for item in offer.call_args.args[0]], ["钉钉"])
+            self.plan.save_notifications({"channel": "off"})
+            self.plan.manual(task_id, "1000")
+            self.plan.run_one(lambda *_: (False, "other failure"))
+            offer.assert_called_once()
+        status = self.server.Plan(self.db).notification_status()
+        self.assertEqual(status["channel"], "off")
+        self.assertEqual([(item["name"], item["enabled"]) for item in status["destinations"]],
+                         [("改名", False), ("钉钉", True)])
+
+    def test_single_notification_destination_is_migrated_once(self):
+        with self.plan.connection() as db:
+            db.execute("INSERT INTO notification_preferences VALUES (1,'webhook',?,?)",
+                       ("https://open.feishu.cn/open-apis/bot/v2/hook/saved-address", "saved-secret"))
+        upgraded = self.server.Plan(self.db)
+        again = self.server.Plan(self.db)
+        self.assertEqual(upgraded.active_destinations(), again.active_destinations())
+        destination, = upgraded.active_destinations()
+        self.assertEqual(destination.hook.secret, "saved-secret")
+        self.assertNotIn("saved-address", json.dumps(upgraded.notification_status()))
+        upgraded.change_destination(destination.id, "remove", {})
+        self.assertEqual(self.server.Plan(self.db).active_destinations(), ())
+
+    def test_dingtalk_webhook_signs_request_and_checks_result(self):
+        import failure_notifications as notifications
+
+        hook = notifications.load_webhook("https://oapi.dingtalk.com/robot/send?access_token=test-token", "test-secret")
+        with patch.object(notifications.time, "time", return_value=1700000000), patch.object(notifications, "build_opener") as build:
+            opener = build.return_value
+            response = opener.open.return_value.__enter__.return_value
+            response.read.return_value = b'{"errcode":0}'
+            notifications.send_webhook(hook, "测试发送")
+            request = opener.open.call_args.args[0]
+            query = parse_qs(urlsplit(request.full_url).query)
+            self.assertEqual(query["timestamp"], ["1700000000000"])
+            self.assertEqual(query["sign"], ["BYMqUCZnSqbfPf1GCfZftO7Rg2g6P+Rp3/4+bLNtSGA="])
+            self.assertEqual(json.loads(request.data), {"msgtype": "text", "text": {"content": "测试发送"}})
+            response.read.return_value = b'{"errcode":310000}'
+            with self.assertRaisesRegex(ValueError, "未接受消息"):
+                notifications.send_webhook(hook, "测试发送")
 
     def test_next_schedule_uses_the_selected_nas_weekdays(self):
         task = {"id": 1, "enabled": True, "time": "23:05", "days": (1 << 0) | (1 << 2)}
@@ -487,6 +631,47 @@ class PowerPlanTest(unittest.TestCase):
         self.assertTrue(plan.run_one(lambda *args: (args == ("container", "stop", "backup"), "")))
         self.assertEqual(plan.snapshot()["runs"][0]["state"], "success")
 
+    def test_disabled_steps_keep_their_schedule_but_do_not_run_until_reenabled(self):
+        step = {"kind": "app", "target": "trim.media"}
+        draft = {
+            "name": "启停", "enabled": True,
+            "triggers": [{"id": "daily", "type": "weekly", "days": list(range(7)),
+                          "times": ["12:00", "22:00"], "time_ids": ["noon", "night"]}],
+            "steps": [
+                step | {"action": "start", "trigger_ids": ["noon"]},
+                step | {"action": "stop", "trigger_ids": ["night"], "enabled": False},
+            ],
+        }
+        task_id = self.plan.save(draft, "1000")
+        plan = self.server.Plan(self.db)
+        self.assertIs(plan.snapshot()["tasks"][0]["steps"][1]["enabled"], False)
+        before = dt.datetime(2026, 12, 7, 21, 55).astimezone()
+        self.assertTrue(self.server.next_scheduled(plan.tasks[0], before, set()).startswith("2026-12-08T12:00"))
+        plan.tick(before.replace(hour=22, minute=0))
+        self.assertEqual(plan.snapshot()["runs"], [])
+        with self.assertRaisesRegex(ValueError, "没有已启用"):
+            plan.manual(task_id, "1000", "night")
+
+        seen = []
+        def execute(kind, action, target):
+            seen.append((kind, action, target))
+            return True, "OK"
+
+        plan.manual(task_id, "1000")
+        self.assertTrue(plan.run_one(execute))
+        draft["steps"][1]["enabled"] = True
+        plan.save(draft, "1000", task_id)
+        plan.tick(before.replace(hour=22, minute=0))
+        self.assertTrue(plan.run_one(execute))
+        self.assertEqual(seen, [("app", "start", "trim.media"), ("app", "stop", "trim.media")])
+
+        for item in draft["steps"]:
+            item["enabled"] = False
+        plan.save(draft, "1000", task_id)
+        self.assertIsNone(plan.snapshot()["tasks"][0]["next_run"])
+        with self.assertRaisesRegex(ValueError, "没有已启用"):
+            plan.manual(task_id, "1000")
+
     def test_container_pull_uses_image_from_inspect(self):
         inspect = {"Config": {"Image": "example.test/my/image:stable"}, "Id": "a" * 64, "State": {"Running": False}}
         responses = [
@@ -497,6 +682,69 @@ class PowerPlanTest(unittest.TestCase):
             reply = self.broker.execute({"kind": "container", "action": "pull", "target": "backup"})
         self.assertTrue(reply["ok"])
         self.assertEqual(run.call_args.args[0][-4:], ["image", "pull", "--", "example.test/my/image:stable"])
+
+    def test_container_update_keeps_running_container_when_image_matches(self):
+        image = "sha256:" + "a" * 64
+        container = {"Config": {"Image": "example.test/app:stable"}, "Image": image,
+                     "Id": "original", "State": {"Running": True}}
+        responses = [subprocess.CompletedProcess([], 0, json.dumps(container), ""),
+                     subprocess.CompletedProcess([], 0, "fetched", ""),
+                     subprocess.CompletedProcess([], 0, image, "")]
+        with patch.object(self.broker.subprocess, "run", side_effect=responses) as run:
+            reply = self.broker.execute({"kind": "container", "action": "update", "target": "test-app"})
+        self.assertTrue(reply["ok"])
+        self.assertIn("无需重建", reply["message"])
+        self.assertEqual(run.call_count, 3)
+
+    def test_container_update_only_recreates_single_compose_service(self):
+        path = Path(self.tmp.name) / "compose.yaml"
+        path.touch()
+        project = "test"
+        service = "app"
+        target = "test-app-1"
+        ref = "example.test/app:stable"
+        old = "sha256:" + "a" * 64
+        new = "sha256:" + "b" * 64
+        prefix = "com.docker.compose."
+        labels = {prefix + "project": project, prefix + "service": service,
+                  prefix + "project.working_dir": str(path.parent), prefix + "project.config_files": str(path)}
+        compose = {"services": {service: {"image": ref}}}
+        for running in (False, True):
+            with self.subTest(running=running):
+                container = {"Config": {"Image": ref, "Labels": labels}, "Image": old,
+                             "Id": "original", "State": {"Running": running}}
+                values = [json.dumps(container), "pulled", new, json.dumps(container), "original",
+                          json.dumps(compose), "recreated"]
+                responses = [subprocess.CompletedProcess([], 0, value, "") for value in values]
+                with patch.object(self.broker.subprocess, "run", side_effect=responses) as run:
+                    reply = self.broker.execute({"kind": "container", "action": "update", "target": target})
+                self.assertTrue(reply["ok"])
+                args = run.call_args.args[0]
+                self.assertIn("--force-recreate", args)
+                self.assertIn("--no-deps", args)
+                self.assertEqual("--no-start" in args, not running)
+                self.assertEqual(args[-1], service)
+
+    def test_failed_pull_does_not_stop_or_recreate_the_container(self):
+        image = "sha256:" + "a" * 64
+        container = {"Config": {"Image": "example.test/app:stable"}, "Image": image, "Id": "original"}
+        responses = [subprocess.CompletedProcess([], 0, json.dumps(container), ""),
+                     subprocess.CompletedProcess([], 1, "", "registry unavailable")]
+        with patch.object(self.broker.subprocess, "run", side_effect=responses) as run:
+            reply = self.broker.execute({"kind": "container", "action": "update", "target": "test-app"})
+        self.assertFalse(reply["ok"])
+        self.assertEqual(run.call_count, 2)
+
+    def test_upgrade_ignores_legacy_notification_settings_and_records_failures(self):
+        task_id = self.plan.save(self.data, "1000")
+        with self.plan.connection() as db:
+            db.execute("CREATE TABLE notification_settings (id INTEGER PRIMARY KEY, url TEXT, secret TEXT)")
+            db.execute("INSERT INTO notification_settings VALUES (1, ?, '')", ("https://example.test/old",))
+        plan = self.server.Plan(self.db)
+        plan.manual(task_id, "1000")
+        self.assertTrue(plan.run_one(lambda *_: (False, "operation failed")))
+        self.assertEqual(plan.snapshot()["runs"][0]["state"], "failure")
+        self.assertEqual(plan.snapshot()["runs"][0]["message"], "operation failed")
 
     @unittest.skipUnless(hasattr(os, "O_NOFOLLOW"), "Linux symlink check")
     def test_icon_file_symlinks_are_not_served(self):

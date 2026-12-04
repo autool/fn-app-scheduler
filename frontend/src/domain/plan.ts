@@ -1,5 +1,5 @@
 export type TargetKind = "app" | "container";
-export type PlanAction = "start" | "stop" | "pull" | "rebuild";
+export type PlanAction = "start" | "stop" | "pull" | "rebuild" | "update";
 export type TaskAction = "run" | "delete";
 export type RunState = "queued" | "running" | "success" | "failure" | "skipped" | "unknown";
 
@@ -16,6 +16,7 @@ export interface PlanDraft {
   enabled: boolean;
   triggers: ScheduleTrigger[];
   steps: PlanStep[];
+  resume_on_boot?: boolean;
 }
 
 type DatedTrigger = { id: string; times: string[]; time_ids?: string[] };
@@ -29,6 +30,7 @@ export interface PlanStep {
   target: string;
   action: PlanAction;
   trigger_ids: string[];
+  enabled?: boolean;
 }
 
 export interface Task extends PlanDraft {
@@ -38,7 +40,26 @@ export interface Task extends PlanDraft {
   target: string;
   last_run: string | null;
   next_run: string | null;
+  pause_until?: string | null;
+  skip_slot?: string | null;
 }
+
+export interface PreviewEntry {
+  id: number;
+  name: string;
+  at: string;
+  steps: PlanStep[];
+  conflicts: string[];
+}
+
+export interface PreviewPage {
+  start: string;
+  end: string;
+  events: PreviewEntry[];
+  next: string | null;
+}
+
+export type TimingAction = "skip" | "undo" | "pause" | "resume";
 
 export interface Run {
   id: number;
@@ -47,13 +68,17 @@ export interface Run {
   kind: TargetKind;
   action: PlanAction;
   queued: string;
+  started_at?: string | null;
+  finished_at?: string | null;
+  elapsed_ms?: number | null;
   slot: string | null;
   state: RunState;
   message: string;
   results: StepResult[];
 }
 
-export type StepResult = Pick<PlanStep, "action" | "target" | "kind"> & Pick<Run, "state" | "message">;
+export type StepResult = Pick<PlanStep, "action" | "target" | "kind"> &
+  Pick<Run, "state" | "message" | "started_at" | "finished_at" | "elapsed_ms"> & { exit_code?: number | null };
 
 export interface DashboardState {
   tasks: Task[];
@@ -75,7 +100,7 @@ export interface TaskRequest {
 export const weekdays = ["一", "二", "三", "四", "五", "六", "日"];
 export const kindNames: Record<TargetKind, string> = { app: "飞牛应用", container: "Docker 容器" };
 export const actionNames: Record<PlanAction, string> = {
-  start: "启动", stop: "停止", pull: "拉取镜像", rebuild: "重建容器"
+  start: "启动", stop: "停止", pull: "拉取镜像", rebuild: "重建容器", update: "有更新时重建"
 };
 export const stateColors: Partial<Record<RunState, string>> = {
   queued: "blue", running: "processing", success: "success", failure: "error", unknown: "warning"
@@ -107,14 +132,14 @@ export function ruleLabel(rule: ScheduleTrigger): string {
 }
 
 export function executionOptions(rules: ScheduleTrigger[]) {
-  return rules.flatMap((rule, index) => {
-    const prefix = `规则 ${index + 1} · ${ruleLabel(rule)}`;
+  return rules.flatMap((rule) => {
+    const prefix = ruleLabel(rule);
     const ids = "times" in rule ? rule.time_ids ?? [] : [];
-    const whole = { value: rule.id, label: ids.length ? prefix + "（全部时间）" : prefix,
-      keys: [rule.id, ...ids] };
+    const whole = { value: rule.id, label: ids.length ? prefix + "（该周期全部时间）" : prefix,
+      keys: [rule.id, ...ids], whole: true };
     if (!("times" in rule)) return [whole];
     return [whole, ...ids.map((id, slot) => ({
-      value: id, label: prefix + " " + (rule.times[slot] || "待填写"), keys: [rule.id, id],
+      value: id, label: prefix + " " + (rule.times[slot] || "待填写"), keys: [rule.id, id], whole: false,
     }))];
   });
 }
@@ -130,10 +155,10 @@ export function scheduleSummary(task: Task): [string, string] {
 }
 
 export function runStatus(run: Pick<Run, "action" | "state"> & { results?: StepResult[] }): string {
-  const action = actionNames[run.action];
+  const action = run.action === "update" ? "检查镜像更新" : actionNames[run.action];
   const group = (run.results?.length ?? 0) > 1;
   switch (run.state) {
-    case "success": return group ? "执行完成" : "已" + action;
+    case "success": return group ? "执行完成" : run.action === "update" ? "镜像检查完成" : "已" + action;
     case "failure": return group ? "执行失败" : action + "失败";
     case "running": return group ? "执行中" : "正在" + action;
     case "queued": return "等待执行";
@@ -145,3 +170,11 @@ export function runStatus(run: Pick<Run, "action" | "state"> & { results?: StepR
 // 接口已经使用 NAS 的时区，界面只裁剪显示格式。
 export const formatTime = (iso: string, seconds = false): string => iso.slice(0, seconds ? 19 : 16).replace("T", " ");
 export const planTime = (iso: string | null): string => iso ? iso.slice(5, 16).replace("T", " ") : "—";
+export const runMode = (run: Run) => run.slot?.startsWith("boot:") ? "开机恢复" : run.slot ? "定时" : "手动";
+
+export function elapsedLabel(ms?: number | null): string {
+  if (ms == null) return "—";
+  if (ms < 1000) return ms + " 毫秒";
+  if (ms < 60000) return (ms / 1000).toFixed(1) + " 秒";
+  return Math.floor(ms / 60000) + " 分 " + Math.floor(ms % 60000 / 1000) + " 秒";
+}

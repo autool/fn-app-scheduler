@@ -1,28 +1,16 @@
 <script setup lang="ts">
-import { h } from "vue";
-import { ClockCircleOutlined, DesktopOutlined, GithubOutlined, MoonOutlined, SunOutlined } from "@antdv-next/icons";
-import { appearanceOptions } from "../composables/useAppearance";
-
-type Appearance = "light" | "dark" | "host";
-defineProps<{ appearance: Appearance; clock: string; appIcon: string }>();
-const emit = defineEmits<{ "update:appearance": [value: Appearance] }>();
-const icons = [SunOutlined, MoonOutlined, DesktopOutlined];
-const options = appearanceOptions.map((option, index) => ({ ...option, icon: () => h(icons[index]) }));
-function setAppearance(value: string | number) {
-  if (value === "light" || value === "dark" || value === "host") emit("update:appearance", value);
-}
+import { ClockCircleOutlined, GithubOutlined } from "@antdv-next/icons";
+import { version } from "../../package.json";
+defineProps<{ clock: string; appIcon: string }>();
 </script>
 
 <template>
 <section aria-labelledby="page-title">
-  <a-card class="about-card appearance-card" variant="borderless">
-    <h2>外观</h2>
-    <a-segmented :value="appearance" @change="setAppearance" block :options="options" aria-label="外观" />
-  </a-card>
   <a-card class="about-card" variant="borderless">
     <h2 class="about-brand"><img :src="appIcon" alt="">定时启停</h2>
     <p>给飞牛应用和 Docker 容器设定启动、停止时间。关掉网页后，任务仍由 NAS 执行。</p>
     <a-descriptions :column="1" size="small">
+      <a-descriptions-item label="版本">v{{ version }}</a-descriptions-item>
       <a-descriptions-item label="开发者">
         <span class="about-detail"><img class="about-avatar" src="/icons/autool.png" alt="">autool</span>
       </a-descriptions-item>

@@ -3,13 +3,15 @@ import { computed, ref, watch } from "vue";
 import { SearchOutlined } from "@antdv-next/icons";
 import PlanActions from "../components/PlanActions.vue";
 import { actionNames, kindNames, matchesQuery, planTime, formatTime, savedName,
-  scheduleSummary, type Task, type TaskAction } from "../domain/plan";
+  scheduleSummary, type Task, type TaskAction, type TimingAction } from "../domain/plan";
 
 const props = defineProps<{ tasks: Task[]; ready: boolean; mobile: boolean; changing: Set<number> }>();
 const emit = defineEmits<{
   edit: [task: Task];
   action: [task: Task, action: TaskAction];
   toggle: [task: Task, value: boolean];
+  copy: [task: Task];
+  timing: [task: Task, action: TimingAction];
 }>();
 const pageSize = 12;
 const planPage = ref(1);
@@ -48,6 +50,10 @@ const pagination = (current: number) => ({ current, pageSize, showSizeChanger: f
 const targetSummary = (task: Task) => task.steps.length === 1
   ? actionNames[task.action] + " " + kindNames[task.kind] + " · " + task.target
   : task.steps.length + " 个子任务";
+const timing = (task: Task) => [
+  task.pause_until ? "暂停至 " + planTime(task.pause_until) : "",
+  task.skip_slot ? "跳过 " + planTime(task.skip_slot) : "",
+].filter(Boolean).join(" · ");
 </script>
 
 <template>
@@ -76,12 +82,17 @@ const targetSummary = (task: Task) => task.steps.length === 1
         </template>
         <time v-else-if="column.key === 'last'" class="time" :datetime="record.last_run || undefined"
           :title="record.last_run ? formatTime(record.last_run) : undefined">{{ planTime(record.last_run) }}</time>
-        <time v-else-if="column.key === 'next'" class="time" :datetime="record.next_run || undefined"
-          :title="record.next_run ? formatTime(record.next_run) : undefined">{{ planTime(record.next_run) }}</time>
+        <template v-else-if="column.key === 'next'">
+          <time class="time" :datetime="record.next_run || undefined"
+            :title="record.next_run ? formatTime(record.next_run) : undefined">{{ planTime(record.next_run) }}</time>
+          <small v-if="timing(record)" class="sub">{{ timing(record) }}</small>
+        </template>
         <a-switch v-else-if="column.key === 'state'" size="small" :checked="record.enabled"
           :loading="changing.has(record.id)" :disabled="!ready"
           :aria-label="'启用 ' + savedName(record)" @change="(value) => emit('toggle', record, Boolean(value))" />
-        <PlanActions v-else-if="column.key === 'actions'" @edit="emit('edit', record)" @action="(action) => emit('action', record, action)" />
+        <PlanActions v-else-if="column.key === 'actions'" :task="record" @edit="emit('edit', record)"
+          @action="(action) => emit('action', record, action)" @copy="emit('copy', record)"
+          @timing="(action) => emit('timing', record, action)" />
       </template>
     </a-table>
     <div v-else class="tile-list">
@@ -99,7 +110,9 @@ const targetSummary = (task: Task) => task.steps.length === 1
           <span>上次执行 {{ planTime(record.last_run) }}</span>
           <span>下次执行 {{ planTime(record.next_run) }}</span>
         </div>
-        <PlanActions @edit="emit('edit', record)" @action="(action) => emit('action', record, action)" />
+        <p v-if="timing(record)" class="tile-line">{{ timing(record) }}</p>
+        <PlanActions :task="record" @edit="emit('edit', record)" @action="(action) => emit('action', record, action)"
+          @copy="emit('copy', record)" @timing="(action) => emit('timing', record, action)" />
       </article>
       <a-pagination v-if="filteredTasks.length > pageSize" v-model:current="planPage"
         :page-size="pageSize" :total="filteredTasks.length" size="small" :show-size-changer="false" />

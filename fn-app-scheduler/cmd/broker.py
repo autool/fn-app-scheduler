@@ -400,7 +400,7 @@ def execute(request):
             return {"ok": True, "items": installed_apps(APP_ROOT)}
         except OSError:
             return {"ok": False, "message": "无法读取飞牛的已安装应用清单"}
-    maintenance = request.get("kind") == "container" and request.get("action") in ("pull", "rebuild")
+    maintenance = request.get("kind") == "container" and action in ("pull", "rebuild", "update")
     args = DOCKER_HOST if maintenance else command(request)
     try:
         if maintenance:
@@ -417,7 +417,8 @@ def execute(request):
         output = "\n".join(line for line in (result.stdout.strip(), result.stderr.strip()) if line)
         reported_error = request["kind"] == "app" and "[error]" in output.casefold()
         ok = result.returncode == 0 and not reported_error
-        return {"ok": ok, "message": output[-12000:] or ("" if ok else f"退出码 {result.returncode}")}
+        return {"ok": ok, "message": output[-12000:] or ("" if ok else f"退出码 {result.returncode}"),
+                "exit_code": result.returncode}
     rows = (json.loads(line) for line in result.stdout.splitlines() if line.strip())
     items = [{"id": row["Names"], "label": row["Names"], "state": row.get("State", ""),
               "image": row.get("Image", "")}

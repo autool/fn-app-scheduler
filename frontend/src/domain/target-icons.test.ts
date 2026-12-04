@@ -21,6 +21,18 @@ test("preserves curated image matches and gives known images priority over conta
   assert.match(presetIcon("certd"), /\/docker\/certd\.png$/);
 });
 
+test("uses the PostgreSQL elephant for Postgres and pgvector images", () => {
+  for (const image of [
+    "postgres:18",
+    "pgvector/pgvector:pg18",
+    "mirror.lan:5000/pgvector/pgvector:pg16-bookworm",
+    "postgis/postgis:17-3.5",
+  ]) {
+    assert.equal(presetIcon(icon(image, "postgres")), presetIcon("postgresql"), image);
+  }
+  assert.notEqual(presetIcon(icon("postgrest/postgrest:latest")), presetIcon("postgresql"));
+});
+
 test("falls back to a distinctive Compose service name and leaves unknown repositories generic", () => {
   assert.equal(icon("private.local:5000/acme/custom:1", "my-nas-code-server-2"), "code-server");
   assert.equal(icon("unknown.example/acme/server:1", "my-nas-server-1"), "docker");

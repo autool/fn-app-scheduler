@@ -13,16 +13,20 @@ import struct
 import sys
 import threading
 import time
+from dataclasses import replace
 from functools import cache
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 if __name__ == "__main__":
     # 启动脚本使用 Python 隔离模式，只显式加载同目录的调度模块。
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-from schedule_rules import legacy_workflow, manual_execution_keys, matching_triggers, next_scheduled, selected_steps, validate_plan
+from schedule_rules import (held, legacy_workflow, manual_execution_keys, matching_triggers,
+                            next_scheduled, preview_events, recovery_step, selected_steps, slot_key, validate_plan)
 from container_icons import ContainerIcons
+from plan_backup import inspect_backup
+from failure_notifications import Destination, FailureNotifications, failure_text, load_webhook
 
 
 PREFIX = "/app/fn-app-scheduler"
@@ -80,10 +84,10 @@ def asset(route):
     return (ASSETS / filename).read_bytes(), content_type
 
 
-def clean_command_output(message):
+def clean_command_output(message, limit=1000):
     text = ANSI_ESCAPE.sub("", message).replace("\x08", "").replace("\r", "\n")
     text = CLI_SPINNER.sub("", text)
-    return "\n".join(line.strip() for line in text.splitlines() if line.strip())[-1000:]
+    return "\n".join(line.rstrip() for line in text.splitlines() if line.strip())[-limit:]
 
 
 def dump(value):
@@ -94,6 +98,7 @@ class Plan:
     def __init__(self, path):
         self.path = path
         self.changed = threading.Condition()
+        self.notifications = FailureNotifications()
         with self.connection() as db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS tasks (
@@ -112,6 +117,19 @@ class Plan:
                 CREATE TABLE IF NOT EXISTS seen (
                     task_id INTEGER NOT NULL, slot TEXT NOT NULL, PRIMARY KEY(task_id, slot)
                 );
+                CREATE TABLE IF NOT EXISTS task_timing (
+                    task_id INTEGER PRIMARY KEY, pause_until TEXT, skip_slot TEXT
+                );
+                CREATE TABLE IF NOT EXISTS scheduler_state (
+                    key TEXT PRIMARY KEY, value TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS notification_preferences (
+                    id INTEGER PRIMARY KEY CHECK(id=1), channel TEXT NOT NULL, url TEXT NOT NULL, secret TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS notification_destinations (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL,
+                    enabled INTEGER NOT NULL, url TEXT NOT NULL UNIQUE, secret TEXT NOT NULL
+                );
             """)
             db.execute("BEGIN IMMEDIATE")
             task_columns = {row["name"] for row in db.execute("PRAGMA table_info(tasks)")}
@@ -126,13 +144,98 @@ class Plan:
                 """)
             if "workflow" not in task_columns:
                 db.execute("ALTER TABLE tasks ADD COLUMN workflow TEXT")
-            if "results" not in {row["name"] for row in db.execute("PRAGMA table_info(runs)")}:
-                db.execute("ALTER TABLE runs ADD COLUMN results TEXT")
+            run_columns = {row["name"] for row in db.execute("PRAGMA table_info(runs)")}
+            for column, kind in (("results", "TEXT"), ("started_at", "TEXT"), ("finished_at", "TEXT"), ("elapsed_ms", "INTEGER")):
+                if column not in run_columns:
+                    db.execute(f"ALTER TABLE runs ADD COLUMN {column} {kind}")
             db.execute("UPDATE runs SET state='skipped',message='服务重启，未补跑' WHERE state='queued'")
             db.execute("UPDATE runs SET state='unknown',message='服务中断，请检查目标状态' WHERE state='running'")
             state = self.read_state(db)
             self.seen = {(row["task_id"], row["slot"]) for row in db.execute("SELECT task_id,slot FROM seen")}
+            preference = db.execute("SELECT channel,url,secret FROM notification_preferences WHERE id=1").fetchone()
+            self.notification_channel = "webhook" if preference and preference["channel"] == "webhook" else "off"
+            if preference and preference["url"]:
+                hook = load_webhook(preference["url"], preference["secret"])
+                db.execute("INSERT OR IGNORE INTO notification_destinations(name,enabled,url,secret) VALUES (?,?,?,?)",
+                           ("原有机器人", True, hook.url, hook.secret))
+                db.execute("UPDATE notification_preferences SET url='',secret='' WHERE id=1")
+            self.destinations = {
+                row["id"]: Destination(row["id"], row["name"], bool(row["enabled"]),
+                                       load_webhook(row["url"], row["secret"]))
+                for row in db.execute("SELECT * FROM notification_destinations ORDER BY id")
+            }
         self.tasks, self.runs, self.queued = state
+
+    def active_destinations(self):
+        with self.changed:
+            if self.notification_channel == "off":
+                return ()
+            return tuple(item for item in self.destinations.values() if item.enabled)
+
+    def notification_status(self):
+        with self.changed:
+            return {"channel": self.notification_channel, "destinations": [
+                {"id": item.id, "name": item.name, "enabled": item.enabled, "provider": item.hook.provider,
+                 "last": self.notifications.status(item)} for item in self.destinations.values()
+            ]}
+
+    def save_notifications(self, data):
+        channel = data.get("channel")
+        if channel not in ("off", "webhook"):
+            raise ValueError("请选择通知渠道")
+        with self.changed:
+            with self.connection() as db:
+                db.execute("INSERT OR REPLACE INTO notification_preferences VALUES (1,?,'','')", (channel,))
+            self.notification_channel = channel
+
+    def save_destination(self, data, destination_id=None):
+        name = data.get("name", "")
+        if not isinstance(name, str) or not 1 <= len(name.strip()) <= 40:
+            raise ValueError("请输入 1 到 40 个字符的接收地址名称")
+        name = name.strip()
+        with self.changed:
+            previous = self.destination(destination_id) if destination_id is not None else None
+            url = data.get("url", "")
+            secret = data.get("secret", "")
+            hook = previous.hook if previous and url == "" and secret == "" else load_webhook(url, secret)
+            if not hook:
+                raise ValueError("请填写群机器人 Webhook 地址")
+            if any(item.id != destination_id and item.hook.url == hook.url for item in self.destinations.values()):
+                raise ValueError("该 Webhook 地址已添加")
+            with self.connection() as db:
+                if previous is None:
+                    destination_id = db.execute(
+                        "INSERT INTO notification_destinations(name,enabled,url,secret) VALUES (?,1,?,?)",
+                        (name, hook.url, hook.secret),
+                    ).lastrowid
+                else:
+                    db.execute("UPDATE notification_destinations SET name=?,url=?,secret=? WHERE id=?",
+                               (name, hook.url, hook.secret, destination_id))
+            self.destinations[destination_id] = Destination(destination_id, name, previous.enabled if previous else True, hook)
+
+    def destination(self, destination_id):
+        item = self.destinations.get(destination_id)
+        if item is None:
+            raise ValueError("接收地址已删除，请刷新设置")
+        return item
+
+    def change_destination(self, destination_id, action, data):
+        with self.changed:
+            item = self.destination(destination_id)
+            if action == "enabled":
+                enabled = data.get("enabled")
+                if type(enabled) is not bool:
+                    raise ValueError("启用状态无效")
+                with self.connection() as db:
+                    db.execute("UPDATE notification_destinations SET enabled=? WHERE id=?", (enabled, destination_id))
+                self.destinations[destination_id] = replace(item, enabled=enabled)
+            elif action == "remove":
+                with self.connection() as db:
+                    db.execute("DELETE FROM notification_destinations WHERE id=?", (destination_id,))
+                del self.destinations[destination_id]
+                self.notifications.last_status.pop(destination_id, None)
+        if action == "test":
+            self.notifications.send(item, "定时启停测试通知。收到这条消息表示群机器人配置有效。")
 
     @contextlib.contextmanager
     def connection(self):
@@ -147,7 +250,10 @@ class Plan:
     @staticmethod
     def read_state(db):
         tasks = []
-        for row in db.execute("SELECT * FROM tasks ORDER BY time, id"):
+        for row in db.execute("""
+            SELECT tasks.*, task_timing.pause_until, task_timing.skip_slot
+            FROM tasks LEFT JOIN task_timing ON tasks.id=task_timing.task_id ORDER BY tasks.time, tasks.id
+        """):
             task = dict(row)
             task["workflow"] = json.loads(task["workflow"]) if task["workflow"] else legacy_workflow(task)
             tasks.append(task)
@@ -162,6 +268,8 @@ class Plan:
                         step["state"] = "unknown"
                     if step["state"] == "queued":
                         step["state"] = "skipped"
+                    if step["state"] in ("skipped", "unknown") and not step.get("message"):
+                        step["message"] = run["message"]
             if run["state"] == "success" and run["kind"] == "app" and "[error]" in run["message"].casefold():
                 run["state"] = "failure"
             runs.append(run)
@@ -190,16 +298,29 @@ class Plan:
             task.update(task.pop("workflow"))
             task["days"] = [day for day in range(7) if task["days"] & (1 << day)]
             task["enabled"] = bool(task["enabled"])
+            if task["pause_until"] and dt.datetime.fromisoformat(task["pause_until"]) <= now:
+                task["pause_until"] = None
+            if task["skip_slot"] and task["skip_slot"] < slot_key(now):
+                task["skip_slot"] = None
         return {"tasks": tasks, "runs": runs, "clock": now.isoformat(timespec="seconds")}
 
-    def save(self, data, owner, task_id=None):
-        name, enabled, workflow = validate_plan(data)
+    def preview(self, now, after):
+        with self.changed:
+            tasks, seen = self.tasks, self.seen
+        return preview_events(tasks, now, seen, after)
+
+    @staticmethod
+    def task_values(name, enabled, workflow, owner):
         first = workflow["steps"][0]
         weekly = next((rule for rule in workflow["triggers"] if rule["type"] == "weekly"), None)
         # 原有字段继续提供单动作摘要。完整配置集中保存在 workflow 中。
         clock = weekly["times"][0] if weekly else ""
         days = sum(1 << day for day in weekly["days"]) if weekly else 0
-        values = (name, first["kind"], first["target"], first["action"], clock, days, enabled, owner, dump(workflow))
+        return name, first["kind"], first["target"], first["action"], clock, days, enabled, owner, dump(workflow)
+
+    def save(self, data, owner, task_id=None):
+        name, enabled, workflow = validate_plan(data)
+        values = self.task_values(name, enabled, workflow, owner)
         placeholders = ",".join("?" for _ in values)
         with self.write() as db:
             if task_id is None:
@@ -212,10 +333,76 @@ class Plan:
             self.cancel_pending(db, task_id, changed)
         return task_id
 
+    def import_plans(self, plans, owner):
+        values = [self.task_values(name, False, workflow, owner) for name, workflow in plans]
+        with self.write() as db:
+            if db.execute("SELECT count(*) FROM tasks").fetchone()[0] + len(values) > 200:
+                raise ValueError("导入后会超过 200 条计划，请缩小备份范围")
+            db.executemany(f"INSERT INTO tasks ({TASK_COLUMNS}) VALUES (?,?,?,?,?,?,?,?,?)", values)
+
     def delete(self, task_id):
         with self.write() as db:
             changed = db.execute("DELETE FROM tasks WHERE id=?", (task_id,)).rowcount
             self.cancel_pending(db, task_id, changed)
+            db.execute("DELETE FROM task_timing WHERE task_id=?", (task_id,))
+
+    def set_timing(self, task_id, action, until, now=None):
+        now = now or dt.datetime.now().astimezone()
+        with self.write() as db:
+            task = next((item for item in self.tasks if item["id"] == task_id), None)
+            if not task:
+                raise ValueError("找不到此任务")
+            pause, skip = task["pause_until"], task["skip_slot"]
+            if action == "pause":
+                if not isinstance(until, str) or not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d", until):
+                    raise ValueError("请填写恢复日期和时间")
+                resume = dt.datetime.fromisoformat(until).astimezone()
+                if resume.strftime("%Y-%m-%dT%H:%M") != until or resume <= now:
+                    raise ValueError("恢复时间必须晚于当前 NAS 时间")
+                pause = resume.isoformat(timespec="seconds")
+                db.execute("""UPDATE runs SET state='skipped',message='计划已暂停'
+                              WHERE task_id=? AND slot IS NOT NULL AND state='queued'""", (task_id,))
+            elif action == "resume":
+                pause = None
+            elif action == "undo":
+                skip = None
+            elif action == "skip":
+                if not skip or skip < slot_key(now):
+                    upcoming = next_scheduled(task, now, self.seen)
+                    if not upcoming:
+                        raise ValueError("这条计划没有下一次定时执行")
+                    skip = slot_key(dt.datetime.fromisoformat(upcoming))
+            else:
+                raise ValueError("无法识别此临时操作")
+            db.execute("INSERT OR REPLACE INTO task_timing VALUES (?,?,?)", (task_id, pause, skip))
+
+    def recover_on_boot(self, boot_id, now, started_at=None):
+        with self.changed:
+            regular = set()
+            candidates = {}
+            recent = {run["task_id"] for run in self.runs if started_at and run["state"] != "skipped"
+                      and dt.datetime.fromisoformat(run["queued"]).astimezone() >= started_at}
+            for task in self.tasks:
+                if task["enabled"] and not held(task, now):
+                    workflow = task["workflow"]
+                    matched = matching_triggers(workflow["triggers"], now)
+                    if matched:
+                        regular.update((step["kind"], step["target"])
+                                       for step in selected_steps(workflow["steps"], matched))
+                step = recovery_step(task, now)
+                if step and task["id"] not in recent:
+                    candidates.setdefault((step["kind"], step["target"]), []).append((task, step))
+            with self.write() as db:
+                previous = db.execute("SELECT value FROM scheduler_state WHERE key='boot'").fetchone()
+                if previous and previous["value"] == boot_id:
+                    return
+                for key, matches in candidates.items():
+                    # 多条计划对同一目标给出相反状态时，保留给正常调度和预览处理。
+                    if key in regular or len({step["action"] for _, step in matches}) > 1:
+                        continue
+                    task, step = matches[0]
+                    self.enqueue(db, task, [step], now.isoformat(timespec="seconds"), task["owner"], "boot:" + boot_id)
+                db.execute("INSERT OR REPLACE INTO scheduler_state VALUES ('boot',?)", (boot_id,))
 
     def set_enabled(self, task_id, enabled):
         if type(enabled) is not bool:
@@ -247,9 +434,10 @@ class Plan:
             if task is None:
                 raise ValueError("找不到此任务")
             workflow = task["workflow"]
-            steps = workflow["steps"]
-            if trigger_id is not None:
-                steps = selected_steps(steps, manual_execution_keys(workflow["triggers"], trigger_id))
+            keys = None if trigger_id is None else manual_execution_keys(workflow["triggers"], trigger_id)
+            steps = selected_steps(workflow["steps"], keys)
+            if not steps:
+                raise ValueError("没有已启用的子任务")
             self.enqueue(db, task, steps, now, owner)
 
     @staticmethod
@@ -264,16 +452,18 @@ class Plan:
               owner, slot, now, state, skipped, dump(results)))
 
     def tick(self, now):
-        slot = now.strftime("%Y-%m-%d %H:%M")
+        slot = slot_key(now)
         with self.changed:
             due = []
             for task in self.tasks:
-                if not task["enabled"] or (task["id"], slot) in self.seen:
+                if not task["enabled"] or held(task, now) or (task["id"], slot) in self.seen:
                     continue
                 workflow = task["workflow"]
                 matched = matching_triggers(workflow["triggers"], now)
                 if matched:
-                    due.append((task, selected_steps(workflow["steps"], matched)))
+                    steps = selected_steps(workflow["steps"], matched)
+                    if steps:
+                        due.append((task, steps))
             if not due:
                 return
             cutoff = (now.date() - dt.timedelta(days=32)).isoformat()
@@ -302,8 +492,9 @@ class Plan:
                 item = db.execute("SELECT * FROM runs WHERE state='queued' ORDER BY id LIMIT 1").fetchone()
                 if item is None:
                     return False
-                db.execute("UPDATE runs SET state='running' WHERE id=?", (item["id"],))
-                started = dt.datetime.now().astimezone().isoformat(timespec="seconds")
+                started = dt.datetime.now().astimezone().isoformat(timespec="milliseconds")
+                start_counter = time.monotonic()
+                db.execute("UPDATE runs SET state='running',started_at=? WHERE id=?", (started, item["id"]))
                 db.execute("UPDATE tasks SET last_run=? WHERE id=?", (started, item["task_id"]))
         results = json.loads(item["results"]) if item["results"] else [
             {key: item[key] for key in ("kind", "action", "target")} | {"state": "queued", "message": ""}
@@ -312,28 +503,43 @@ class Plan:
         for result in results:
             if not ok:
                 result["state"] = "skipped"
+                result["message"] = "前序子任务失败，已跳过"
                 continue
             result["state"] = "running"
+            result["started_at"] = dt.datetime.now().astimezone().isoformat(timespec="milliseconds")
+            step_counter = time.monotonic()
             with self.write() as db:
                 db.execute("UPDATE runs SET results=? WHERE id=?", (dump(results), item["id"]))
             try:
-                ok, output = execute(result["kind"], result["action"], result["target"])
+                ok, output, *diagnostics = execute(result["kind"], result["action"], result["target"])
             except Exception as error:
-                ok, output = False, str(error)
-            message = clean_command_output(output)
-            result.update(state="success" if ok else "failure", message=message)
+                ok, output, diagnostics = False, str(error), []
+            output = clean_command_output(output, 12000)
+            message = output[-1000:]
+            result.update(state="success" if ok else "failure", message=output,
+                          finished_at=dt.datetime.now().astimezone().isoformat(timespec="milliseconds"),
+                          elapsed_ms=round((time.monotonic() - step_counter) * 1000))
+            if diagnostics and type(diagnostics[0]) is int:
+                result["exit_code"] = diagnostics[0]
+        finished = dt.datetime.now().astimezone().isoformat(timespec="milliseconds")
+        elapsed = round((time.monotonic() - start_counter) * 1000)
         with self.write() as db:
-            db.execute("UPDATE runs SET state=?,message=?,results=? WHERE id=?",
-                       ("success" if ok else "failure", message, dump(results), item["id"]))
+            db.execute("UPDATE runs SET state=?,message=?,results=?,finished_at=?,elapsed_ms=? WHERE id=?",
+                       ("success" if ok else "failure", message, dump(results), finished, elapsed, item["id"]))
             db.execute("""DELETE FROM runs WHERE state NOT IN ('queued','running')
                           AND id < (SELECT min(id) FROM (SELECT id FROM runs ORDER BY id DESC LIMIT 1000))""")
+        destinations = self.active_destinations() if not ok else ()
+        if destinations:
+            failed = next(result for result in results if result["state"] == "failure")
+            now = dt.datetime.now().astimezone().isoformat(sep=" ", timespec="seconds")
+            self.notifications.offer(destinations, failure_text(item["name"], failed, now))
         return True
 
 
 def request_broker(path, kind, action, target=None):
     try:
         with socket.socket(socket.AF_UNIX) as conn:
-            conn.settimeout(910 if action in ("pull", "rebuild") else 55)
+            conn.settimeout({"pull": 910, "rebuild": 270, "update": 1200}.get(action, 55))
             conn.connect(path)
             conn.sendall(json.dumps({"kind": kind, "action": action, "target": target}).encode() + b"\n")
             with conn.makefile("rb") as response:
@@ -422,6 +628,18 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(200, data, mime, "private, max-age=86400")
         if route == "api/state":
             return self.json(200, self.server.plan.snapshot() | {"user": gateway_profile(self.headers, owner)})
+        if route == "api/notifications":
+            return self.json(200, self.server.plan.notification_status())
+        if route == "api/preview":
+            query = parse_qs(urlsplit(self.path).query)
+            now = dt.datetime.now().astimezone()
+            start, after = (dt.datetime.fromisoformat(query[key][0]).astimezone() if key in query else None
+                            for key in ("start", "after"))
+            if start and not now - dt.timedelta(days=1) <= start <= now + dt.timedelta(minutes=1):
+                raise ValueError("预览已过期，请刷新")
+            if after and (not start or not 0 <= after.timestamp() - start.timestamp() <= 86400):
+                raise ValueError("预览时间无效")
+            return self.json(200, self.server.plan.preview(start or now, after))
         docker_icon = re.fullmatch(r"api/docker-icons/([a-z0-9][a-z0-9-]{1,63})", route)
         if docker_icon:
             icon = self.server.container_icons.resolve(docker_icon[1])
@@ -447,15 +665,38 @@ class Handler(BaseHTTPRequestHandler):
                 or self.headers.get("Sec-Fetch-Site") in ("cross-site", "same-site")):
             return self.json(403, {"error": "仅接受管理界面发出的操作"})
         length = int(self.headers.get("Content-Length", "0"))
-        if not 0 < length <= 32768:
+        import_route = route in ("api/plans/import/preview", "api/plans/import")
+        if not 0 < length <= (8 * 1024 * 1024 if import_route else 32768):
             raise ValueError("请求长度不正确")
         data = json.loads(self.rfile.read(length))
         if not isinstance(data, dict):
             raise ValueError("请求格式不正确")
         plan = self.server.plan
+        if route == "api/notifications":
+            plan.save_notifications(data)
+            return self.json(200, plan.notification_status())
+        if route == "api/notifications/destinations":
+            plan.save_destination(data)
+            return self.json(200, plan.notification_status())
+        destination_action = re.fullmatch(r"api/notifications/destinations/([1-9][0-9]{0,11})/(edit|enabled|remove|test)", route)
+        if destination_action:
+            destination_id, action = int(destination_action[1]), destination_action[2]
+            if action == "edit":
+                plan.save_destination(data, destination_id)
+            else:
+                plan.change_destination(destination_id, action, data)
+            return self.json(200, plan.notification_status())
+        if import_route:
+            plans, info = inspect_backup(data, lambda kind: self.server.broker(kind, "list"))
+            if route.endswith("/preview"):
+                return self.json(200, info)
+            if info["missing"]:
+                raise ValueError("还有目标需要重新选择，请先核对导入预览")
+            plan.import_plans(plans, owner)
+            return self.json(200, {"count": len(plans)})
         if route == "api/tasks":
             return self.json(200, {"id": plan.save(data, owner)})
-        match = re.fullmatch(r"api/tasks/([1-9][0-9]{0,11})/(edit|delete|run|enabled)", route)
+        match = re.fullmatch(r"api/tasks/([1-9][0-9]{0,11})/(edit|delete|run|enabled|timing)", route)
         if not match:
             return self.json(404, {"error": "接口不存在"})
         task_id, action = int(match[1]), match[2]
@@ -465,6 +706,8 @@ class Handler(BaseHTTPRequestHandler):
             plan.delete(task_id)
         elif action == "enabled":
             plan.set_enabled(task_id, data.get("enabled"))
+        elif action == "timing":
+            plan.set_timing(task_id, data.get("action"), data.get("until"))
         else:
             plan.manual(task_id, owner, data.get("trigger_id"))
         return self.json(200, {"id": task_id})
@@ -484,10 +727,22 @@ def schedule(plan):
         time.sleep(max(0.1, min(5, 60 - now.second - now.microsecond / 1_000_000)))
 
 
+def startup_recovery(plan):
+    # 让 fnOS 和 Docker 先完成启动。同一次开机内服务重启不会重复恢复。
+    started_at = dt.datetime.now().astimezone()
+    time.sleep(30)
+    try:
+        boot_id = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+        if re.fullmatch(r"[a-f0-9-]{36}", boot_id):
+            plan.recover_on_boot(boot_id, dt.datetime.now().astimezone(), started_at)
+    except (OSError, sqlite3.Error) as error:
+        print(f"开机恢复未执行 {error}", file=sys.stderr)
+
+
 def work(plan, broker):
     def run(kind, action, target):
         reply = broker(kind, action, target)
-        return reply["ok"], reply["message"]
+        return reply["ok"], reply["message"], reply.get("exit_code")
 
     while True:
         plan.wait_for_work()
@@ -511,5 +766,7 @@ if __name__ == "__main__":
         server.broker = broker
         threading.Thread(target=schedule, args=(server.plan,), daemon=True).start()
         threading.Thread(target=work, args=(server.plan, broker), daemon=True).start()
+        threading.Thread(target=plan.notifications.work, args=(plan.active_destinations,), daemon=True).start()
+        threading.Thread(target=startup_recovery, args=(server.plan,), daemon=True).start()
         os.chmod(web_socket, 0o666)
         server.serve_forever()
