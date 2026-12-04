@@ -1,5 +1,15 @@
 #!/bin/bash
 
-### This script is called after the user uninstalls the application.
+set -eu
 
-exit 0
+if [ "${wizard_data_action:-keep}" != delete ]; then
+    exit 0
+fi
+
+if [ -z "${TRIM_PKGVAR:-}" ] || ! CDPATH= cd -P -- "$TRIM_PKGVAR" ||
+    [[ ! "$PWD" =~ ^/vol[0-9]+/@appdata/fn-app-scheduler$ ]]; then
+    printf '%s\n' '无法确认定时启停的数据目录，已停止清理。' >&2
+    exit 1
+fi
+
+rm -f -- plan.sqlite3 plan.sqlite3-wal plan.sqlite3-shm plan.sqlite3-journal

@@ -1,0 +1,27 @@
+[
+  {
+    "stepTitle": "处理定时启停数据",
+    "items": [
+      {
+        "type": "radio",
+        "field": "wizard_data_action",
+        "label": "卸载后如何处理数据",
+        "initValue": "keep",
+        "options": [
+          {
+            "label": "保留数据",
+            "value": "keep"
+          },
+          {
+            "label": "清空数据",
+            "value": "delete"
+          }
+        ]
+      },
+      {
+        "type": "tips",
+        "helpText": "保留数据后，重装可继续使用。清空会删除定时启停中的计划、执行记录和 Webhook 配置。"
+      }
+    ]
+  }
+]

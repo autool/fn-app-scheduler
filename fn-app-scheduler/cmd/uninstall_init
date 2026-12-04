@@ -1,5 +1,4 @@
 #!/bin/bash
 
-### This script is called after the user uninstalls the application.
-
-exit 0
+set -eu
+exec "$(dirname -- "$0")/main" stop
