@@ -8,7 +8,7 @@
 
 ## 功能
 
-- 直接选择已安装的飞牛应用或 Docker 容器。应用图标读取 NAS 上的原图，Docker 支持离线图标及在线匹配。
+- 定时启动或停止飞牛应用和 Docker 容器，容器还可以定时拉取镜像和重建。
 - 一条计划可以设多个时间，支持每天、工作日、自选星期、每月指定日期、单次执行和固定间隔。
 - 为同一目标添加多个子任务，分别指定执行时间，并调整执行顺序。
 - 查看上次和下次执行时间，一键启停计划，也可以手动执行和查看结果。
@@ -21,8 +21,6 @@
 1. 从 [GitHub Releases](https://github.com/autool/fn-app-scheduler/releases/latest) 下载 `fn-app-scheduler.fpk`。
 2. 用飞牛管理员账号打开 **应用中心 → 手动安装**，选择安装包。
 3. 从飞牛桌面打开 **定时启停**，点击 **新建任务**。
-
-当前提供未签名测试包，设备需支持手动安装。使用旧包名 `fn-powerplan` 的测试版数据保存在旧应用中。 [飞牛应用签名文档](https://developer.fnnas.com/docs/quick-started/app-signing/)
 
 ## 使用示例
 
@@ -53,7 +51,7 @@ git clone https://github.com/autool/fn-app-scheduler.git
 cd fn-app-scheduler
 npm --prefix frontend ci
 npm --prefix frontend run build
-fnpack build --nosign --directory fn-app-scheduler
+fnpack build --directory fn-app-scheduler
 ```
 
 运行测试：
