@@ -37,7 +37,7 @@ ICON_FILES = ("ICON.PNG", "ICON_256.PNG", "icon.png", "icon_64.png", "icon_256.p
 ICON_STEMS = ("icon64", "icon", "appicon", "logo", "icon96", "icon128", "icon256",
               "appicon64", "appicon256", "icon48", "icon32", "icon24", "icon16", "favicon")
 DESKTOP_ICON_SIZES = (64, 96, 72, 128, 256, 48, 32, 24, 16, 512)
-MAX_ICON_BYTES = 1024 * 1024
+MAX_ICON_BYTES = 2 * 1024 * 1024
 MAX_UI_CONFIG_BYTES = 256 * 1024
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".ico", ".svg"}
 DOCKER_HOST = ["docker", "--host", "unix:///var/run/docker.sock"]

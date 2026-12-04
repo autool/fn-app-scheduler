@@ -34,6 +34,8 @@ ANSI_ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 CLI_SPINNER = re.compile(r"(?i)(?<!\S)[\\|/-][ \t]*(?:starting|stopping)\.*(?!\S)")
 GATEWAY_UNITS = {"trim_open_gateway.service", "trim_http_cgi.service"}
 TASK_COLUMNS = "name,kind,target,action,time,days,enabled,owner,workflow"
+# 执行器以 Base64 返回原图，上限为 2 MiB，再预留 JSON 包装的空间。
+APP_ICON_RESPONSE_LIMIT = 2_800_000
 
 
 def administrator(headers):
@@ -335,7 +337,7 @@ def request_broker(path, kind, action, target=None):
             conn.connect(path)
             conn.sendall(json.dumps({"kind": kind, "action": action, "target": target}).encode() + b"\n")
             with conn.makefile("rb") as response:
-                limit = 1500000 if action in ("icon", "icon-alternate") else 1024 * 1024
+                limit = APP_ICON_RESPONSE_LIMIT if action in ("icon", "icon-alternate") else 1024 * 1024
                 line = response.readline(limit)
         return json.loads(line)
     except (OSError, ValueError):

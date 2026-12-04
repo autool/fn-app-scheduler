@@ -1,6 +1,7 @@
 import datetime as dt
 import base64
 import importlib.util
+import io
 import json
 import os
 import tempfile
@@ -211,6 +212,29 @@ class PowerPlanTest(unittest.TestCase):
             self.assertEqual(reply["type"], "image/jpeg")
             self.assertEqual(base64.b64decode(reply["data"]), large)
             self.assertFalse(self.broker.execute(request | {"target": "../trim.media"})["ok"])
+
+    def test_large_ikuai_desktop_icon_remains_available(self):
+        root = Path(self.tmp.name) / "apps"
+        package = root / "ikuai"
+        images = package / "target/ui/images"
+        images.mkdir(parents=True)
+        (package / "manifest").write_text("appname=ikuai\ndesktop_uidir=ui\n", encoding="utf-8")
+        (images.parent / "config").write_text(
+            json.dumps({".url": {"ikuai.main": {"icon": "images/icon_{0}.png"}}}), encoding="utf-8"
+        )
+        original = b"\x89PNG\r\n\x1a\n" + bytes(1_260_356 - 8)
+        (images / "icon_64.png").write_bytes(original)
+        self.assertTrue(self.broker.installed_apps(root)[0].get("icon"))
+        self.assertEqual(self.broker.read_app_icon(root, "ikuai"), ("image/png", original))
+        with patch.object(self.broker, "APP_ROOT", root):
+            reply = self.broker.execute({"kind": "app", "action": "icon", "target": "ikuai"})
+        unix = getattr(self.server.socket, "AF_UNIX", 1)
+        with patch.object(self.server.socket, "AF_UNIX", unix, create=True), \
+                patch.object(self.server.socket, "socket") as connection:
+            client = connection.return_value.__enter__.return_value
+            client.makefile.return_value = io.BytesIO(json.dumps(reply).encode() + b"\n")
+            icon = self.server.request_broker("/tmp/executor.sock", "app", "icon", "ikuai")
+        self.assertEqual(base64.b64decode(icon["data"]), original)
 
     def test_desktop_icon_uses_primary_entry_and_safe_local_paths(self):
         root = Path(self.tmp.name) / "apps"
