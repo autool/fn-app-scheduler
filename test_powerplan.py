@@ -689,14 +689,15 @@ class PowerPlanTest(unittest.TestCase):
                      "Id": "original", "State": {"Running": True}}
         responses = [subprocess.CompletedProcess([], 0, json.dumps(container), ""),
                      subprocess.CompletedProcess([], 0, "fetched", ""),
-                     subprocess.CompletedProcess([], 0, image, "")]
+                     subprocess.CompletedProcess([], 0, image, ""),
+                     subprocess.CompletedProcess([], 0, json.dumps(container), "")]
         with patch.object(self.broker.subprocess, "run", side_effect=responses) as run:
             reply = self.broker.execute({"kind": "container", "action": "update", "target": "test-app"})
         self.assertTrue(reply["ok"])
         self.assertIn("无需重建", reply["message"])
-        self.assertEqual(run.call_count, 3)
+        self.assertEqual(run.call_count, 4)
 
-    def test_container_update_only_recreates_single_compose_service(self):
+    def test_container_update_verifies_the_recreated_service_uses_pulled_image(self):
         path = Path(self.tmp.name) / "compose.yaml"
         path.touch()
         project = "test"
@@ -714,16 +715,43 @@ class PowerPlanTest(unittest.TestCase):
                 container = {"Config": {"Image": ref, "Labels": labels}, "Image": old,
                              "Id": "original", "State": {"Running": running}}
                 values = [json.dumps(container), "pulled", new, json.dumps(container), "original",
-                          json.dumps(compose), "recreated"]
+                          json.dumps(compose), new, "recreated",
+                          json.dumps(container | {"Id": "recreated", "Image": new})]
                 responses = [subprocess.CompletedProcess([], 0, value, "") for value in values]
                 with patch.object(self.broker.subprocess, "run", side_effect=responses) as run:
                     reply = self.broker.execute({"kind": "container", "action": "update", "target": target})
                 self.assertTrue(reply["ok"])
-                args = run.call_args.args[0]
+                self.assertIn("容器实际使用：" + new, reply["message"])
+                args = next(call.args[0] for call in run.call_args_list if "--force-recreate" in call.args[0])
                 self.assertIn("--force-recreate", args)
                 self.assertIn("--no-deps", args)
                 self.assertEqual("--no-start" in args, not running)
                 self.assertEqual(args[-1], service)
+
+        def attempt(current, tag, rebuilt=None):
+            values = ["pulled", new, json.dumps(current), current["Id"], json.dumps(compose), tag]
+            if rebuilt:
+                values.extend(["recreated", json.dumps(rebuilt)])
+            return values
+
+        still_old = container | {"Id": "recreated-with-old-image"}
+        with_new = still_old | {"Id": "recreated-with-new-image", "Image": new}
+        values = [json.dumps(container), *attempt(container, old), *attempt(container, new, still_old),
+                  *attempt(still_old, new, with_new)]
+        responses = [subprocess.CompletedProcess([], 0, value, "") for value in values]
+        with patch.object(self.broker.subprocess, "run", side_effect=responses):
+            reply = self.broker.execute({"kind": "container", "action": "update", "target": target})
+        self.assertTrue(reply["ok"])
+        self.assertIn("自动重试 2 次", reply["message"])
+        self.assertIn("容器实际使用：" + new, reply["message"])
+
+        values = [json.dumps(container), *attempt(container, old) * 3]
+        responses = [subprocess.CompletedProcess([], 0, value, "") for value in values]
+        with patch.object(self.broker.subprocess, "run", side_effect=responses) as run:
+            reply = self.broker.execute({"kind": "container", "action": "update", "target": target})
+        self.assertFalse(reply["ok"])
+        self.assertIn("自动重试后仍未换成新镜像", reply["message"])
+        self.assertFalse(any("--force-recreate" in call.args[0] for call in run.call_args_list))
 
     def test_failed_pull_does_not_stop_or_recreate_the_container(self):
         image = "sha256:" + "a" * 64
