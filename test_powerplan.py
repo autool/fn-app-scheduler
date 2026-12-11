@@ -886,5 +886,25 @@ class PowerPlanTest(unittest.TestCase):
         self.assertEqual(elapsed, 60)
 
 
+    def test_ikuai_checks_id_in_wrapped_detail_before_and_after_update(self):
+        from ikuai import Ikuai
+
+        router = Ikuai("https://192.168.1.1", "fixture-token")
+        rule = {"id": 11, "tagname": "测试规则", "interface": "wan1", "protocol": "tcp",
+                "wan_port": "8111", "lan_addr": "192.168.1.20", "lan_port": "8111", "enabled": "yes"}
+        target = router.target(rule)["id"]
+        wrapped = {"data": [rule], "total": 1}
+        after = {"data": [dict(rule, enabled="no")], "total": 1}
+        with patch.object(Ikuai, "request", side_effect=[wrapped, None, after]) as request:
+            self.assertEqual(router.set_rule(target, False), "已停用 测试规则")
+            self.assertEqual(request.call_args_list[1].args,
+                             ("PATCH", "/api/v4.0/network/dnat/rules/11", {"enabled": "no"}))
+        mislabeled = {"data": [dict(rule, id=10)], "total": 1}
+        with patch.object(Ikuai, "request", return_value=mislabeled) as request:
+            with self.assertRaisesRegex(ValueError, "重新选择规则"):
+                router.set_rule(target, False)
+            self.assertEqual(request.call_count, 1)
+
+
 if __name__ == "__main__":
     unittest.main()

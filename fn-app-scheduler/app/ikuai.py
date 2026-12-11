@@ -151,6 +151,8 @@ class Ikuai:
 
         def read_rule():
             rule = self.request("GET", path)
+            if isinstance(rule, dict) and isinstance(rule.get("data"), list):
+                rule = rule["data"]
             if isinstance(rule, list) and len(rule) == 1:
                 rule = rule[0]
             if not isinstance(rule, dict) or self.target(rule)["id"] != target:
