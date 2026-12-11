@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from "vue";
-import { DatabaseOutlined } from "@antdv-next/icons";
+import { ApiOutlined, DatabaseOutlined } from "@antdv-next/icons";
 import { appIcon, dockerIcon } from "../api/planner";
 import type { Target, TargetKind } from "../domain/plan";
 import { containerIconLookupName, containerIconName, presetIcon } from "../domain/target-icons";
@@ -28,6 +28,7 @@ const sources = computed(() => {
       presetIcon("docker"),
     ];
   }
+  if (props.kind !== "app") return [];
   if (loadedNativeSource.value) return [loadedNativeSource.value];
   if (!props.target.icon) return [];
   // 浏览器无法解码第一份本机原图时，再试同一应用的另一份原图。
@@ -55,5 +56,6 @@ function handleError(event: Event) {
     <img v-if="source" :key="source" loading="lazy" decoding="async" alt="" :src="source"
       @load="handleLoad" @error="handleError">
     <DatabaseOutlined v-else-if="kind === 'container'" />
+    <ApiOutlined v-else-if="kind === 'ikuai'" />
   </span>
 </template>

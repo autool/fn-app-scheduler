@@ -5,6 +5,7 @@ import heapq
 import re
 from itertools import count, groupby
 
+from ikuai import TARGET_ID as IKUAI_TARGET
 
 TARGET = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 CLOCK = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]")
@@ -64,13 +65,15 @@ def validate_step(raw, trigger_ids):
     if not isinstance(raw, dict):
         raise ValueError("子任务格式无效")
     kind, target, action = (raw.get(key) for key in ("kind", "target", "action"))
-    if kind not in ("app", "container"):
+    if kind not in ("app", "container", "ikuai"):
         raise ValueError("请选择目标类型")
     actions = ("start", "stop", "pull", "rebuild", "update") if kind == "container" else ("start", "stop")
     if action not in actions:
         raise ValueError("请选择有效的动作")
     if not isinstance(target, str) or not TARGET.fullmatch(target):
-        raise ValueError("请从目标列表选择应用或容器")
+        raise ValueError("请从列表选择目标")
+    if kind == "ikuai" and not IKUAI_TARGET.fullmatch(target):
+        raise ValueError("请从列表选择爱快端口映射")
     if kind == "app" and target.lower() in ("fn-app-scheduler", "python312"):
         raise ValueError("此应用是调度器或其必需组件")
     enabled = raw.get("enabled", True)
@@ -217,7 +220,7 @@ def slot_key(slot):
 
 def held(task, now):
     pause = task.get("pause_until")
-    return bool((pause and now.astimezone() < dt.datetime.fromisoformat(pause))
+    return bool(task.get("blocked") or (pause and now.astimezone() < dt.datetime.fromisoformat(pause))
                 or task.get("skip_slot") == slot_key(now))
 
 
@@ -235,7 +238,7 @@ def active_triggers(triggers, steps):
 
 def scheduled_events(task, now, seen, end=None):
     """按实际调度时序生成未跳过、未暂停的计划触发时刻。"""
-    if not task["enabled"]:
+    if not task["enabled"] or task.get("blocked"):
         return
     workflow = task.get("workflow")
     triggers = workflow["triggers"] if workflow else [legacy_trigger(task)]

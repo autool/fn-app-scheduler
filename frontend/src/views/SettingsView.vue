@@ -6,6 +6,8 @@ import type { Task } from "../domain/plan";
 import type { GlassSettings } from "../domain/glass-settings";
 import PlanBackup from "../components/PlanBackup.vue";
 import NotificationSettings from "../components/NotificationSettings.vue";
+import IkuaiSettings from "../components/IkuaiSettings.vue";
+import DockerSettings from "../components/DockerSettings.vue";
 import GlassSettingsForm from "../components/GlassSettingsForm.vue";
 
 defineProps<{ tasks: Task[]; ready: boolean; dark: boolean }>();
@@ -34,6 +36,8 @@ const surfaces = [{ label: "原生", value: "native" }, { label: "透明玻璃",
         <GlassSettingsForm v-if="surface === 'glass'" v-model="glass" :dark="dark" />
       </div>
     </a-card>
+    <IkuaiSettings />
+    <DockerSettings @changed="emit('imported')" />
     <PlanBackup :tasks="tasks" :ready="ready" @imported="emit('imported')" />
     <NotificationSettings />
   </section>

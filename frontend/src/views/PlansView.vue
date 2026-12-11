@@ -2,7 +2,7 @@
 import { computed, ref, watch } from "vue";
 import { SearchOutlined } from "@antdv-next/icons";
 import PlanActions from "../components/PlanActions.vue";
-import { actionNames, kindNames, matchesQuery, planTime, formatTime, savedName,
+import { operationName, kindNames, matchesQuery, planTime, formatTime, savedName,
   scheduleSummary, type Task, type TaskAction, type TimingAction } from "../domain/plan";
 
 const props = defineProps<{ tasks: Task[]; ready: boolean; mobile: boolean; changing: Set<number> }>();
@@ -21,15 +21,15 @@ function setFilter(value: string | number) {
   if (value === "all" || value === "enabled" || value === "paused") filter.value = value;
 }
 const filters = computed(() => {
-  const enabled = props.tasks.filter((task) => task.enabled).length;
+  const enabled = props.tasks.filter((task) => task.enabled && !task.blocked).length;
   return [
     { value: "all", label: "全部 " + props.tasks.length },
     { value: "enabled", label: "已启用 " + enabled },
-    { value: "paused", label: "已停用 " + (props.tasks.length - enabled) }
+    { value: "paused", label: "未运行 " + (props.tasks.length - enabled) }
   ];
 });
 const filteredTasks = computed(() => props.tasks.filter((task) =>
-  (filter.value === "all" || task.enabled === (filter.value === "enabled")) &&
+  (filter.value === "all" || (task.enabled && !task.blocked) === (filter.value === "enabled")) &&
   matchesQuery(search.value, savedName(task), ...task.steps.map((step) => step.target))));
 const visiblePlans = computed(() => filteredTasks.value.slice((planPage.value - 1) * pageSize, planPage.value * pageSize));
 
@@ -48,7 +48,8 @@ const taskColumns = [
 ];
 const pagination = (current: number) => ({ current, pageSize, showSizeChanger: false, hideOnSinglePage: true });
 const targetSummary = (task: Task) => task.steps.length === 1
-  ? actionNames[task.action] + " " + kindNames[task.kind] + " · " + task.target
+  ? task.kind === "ikuai" ? operationName(task) + " " + kindNames[task.kind]
+    : operationName(task) + " " + kindNames[task.kind] + " · " + task.target
   : task.steps.length + " 个子任务";
 const timing = (task: Task) => [
   task.pause_until ? "暂停至 " + planTime(task.pause_until) : "",
@@ -75,6 +76,7 @@ const timing = (task: Task) => [
         <template v-else-if="column.key === 'name'">
           <strong class="record-name">{{ savedName(record) }}</strong>
           <small class="sub target-id">{{ targetSummary(record) }}</small>
+          <small v-if="record.block_reason" class="sub">{{ record.block_reason }}</small>
         </template>
         <template v-else-if="column.key === 'schedule'">
           <span class="time">{{ scheduleSummary(record)[0] }}</span>
@@ -87,9 +89,11 @@ const timing = (task: Task) => [
             :title="record.next_run ? formatTime(record.next_run) : undefined">{{ planTime(record.next_run) }}</time>
           <small v-if="timing(record)" class="sub">{{ timing(record) }}</small>
         </template>
-        <a-switch v-else-if="column.key === 'state'" size="small" :checked="record.enabled"
-          :loading="changing.has(record.id)" :disabled="!ready"
-          :aria-label="'启用 ' + savedName(record)" @change="(value) => emit('toggle', record, Boolean(value))" />
+        <template v-else-if="column.key === 'state'">
+          <a-tag v-if="record.blocked" :title="record.block_reason">已暂停</a-tag>
+          <a-switch v-else size="small" :checked="record.enabled" :loading="changing.has(record.id)" :disabled="!ready"
+            :aria-label="'启用 ' + savedName(record)" @change="(value) => emit('toggle', record, Boolean(value))" />
+        </template>
         <PlanActions v-else-if="column.key === 'actions'" :task="record" @edit="emit('edit', record)"
           @action="(action) => emit('action', record, action)" @copy="emit('copy', record)"
           @timing="(action) => emit('timing', record, action)" />
@@ -101,10 +105,12 @@ const timing = (task: Task) => [
         <div class="tile-heading">
           <span class="tile-number">{{ (planPage - 1) * pageSize + index + 1 }}</span>
           <strong class="record-name">{{ savedName(record) }}</strong>
-          <a-switch size="small" :checked="record.enabled" :loading="changing.has(record.id)" :disabled="!ready"
+          <a-tag v-if="record.blocked" :title="record.block_reason">已暂停</a-tag>
+          <a-switch v-else size="small" :checked="record.enabled" :loading="changing.has(record.id)" :disabled="!ready"
             :aria-label="'启用 ' + savedName(record)" @change="(value) => emit('toggle', record, Boolean(value))" />
         </div>
         <p class="tile-target">{{ targetSummary(record) }}</p>
+        <p v-if="record.block_reason" class="tile-line">{{ record.block_reason }}</p>
         <p class="tile-line">{{ scheduleSummary(record).filter(Boolean).join(" · ") }}</p>
         <div class="tile-times">
           <span>上次执行 {{ planTime(record.last_run) }}</span>

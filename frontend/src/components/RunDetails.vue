@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, watch } from "vue";
-import { actionNames, elapsedLabel, formatTime, kindNames, runMode, runStatus, savedName, stateColors,
+import { operationName, elapsedLabel, formatTime, kindNames, runMode, runStatus, savedName, stateColors,
   type Run, type StepResult } from "../domain/plan";
 import { useTargetDirectory } from "../composables/targetDirectory";
 
@@ -22,7 +22,13 @@ const summary = computed(() => {
     .filter(Boolean).join(" · ");
 });
 const timestamp = (value?: string | null) => value ? formatTime(value, true) : "—";
-const failureReason = (step: StepResult) => step.message.trim().split("\n").at(-1) || "命令执行失败";
+const failureReason = (step: StepResult) => {
+  const message = step.message.trim();
+  if (/rpcbroker.*permission denied/i.test(message)) {
+    return "飞牛应用中心拒绝本机包账号，请在设置中授权应用中心";
+  }
+  return message.split("\n").at(-1) || "命令执行失败";
+};
 watch(steps, (items) => { void prepare(items); }, { immediate: true });
 </script>
 
@@ -49,8 +55,8 @@ watch(steps, (items) => { void prepare(items); }, { immediate: true });
       <li v-for="(step, index) in steps" :key="index" class="run-step">
         <div class="run-heading">
           <div>
-            <strong>{{ actionNames[step.action] }} {{ targetName(step) }}</strong>
-            <small class="run-target-id">{{ kindNames[step.kind] }}<template v-if="targetName(step) !== step.target"> · {{ step.target }}</template></small>
+            <strong>{{ operationName(step) }} {{ targetName(step) }}</strong>
+            <small class="run-target-id">{{ kindNames[step.kind] }}<template v-if="step.kind !== 'ikuai' && targetName(step) !== step.target"> · {{ step.target }}</template></small>
           </div>
           <a-tag :color="stateColors[step.state]">{{ runStatus(step) }}</a-tag>
         </div>

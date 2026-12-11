@@ -1,7 +1,8 @@
 appname=fn-app-scheduler
-version=0.1.2
+version=0.1.5
 display_name=定时启停
-desc=定时启动或停止飞牛应用和 Docker 容器。支持多个执行时间、按顺序运行子任务和查看执行记录。Docker 容器还可定时拉取镜像和重建。
+desc=定时启停飞牛应用、Docker 容器和爱快端口映射，支持拉取镜像和查看执行记录。Docker 需要在设置中通过飞牛授权。
+changelog=修复 qBittorrent 等飞牛应用的启停权限问题，请在设置中授予应用中心权限。<br />修复 MoviePilot 等容器的命令输出误判。<br />修复 Kafka 等容器退出后仍显示停止失败的问题。<br />爱快内网 HTTPS 新增允许自签名证书选项。
 source=thirdparty
 platform=all
 maintainer=autool

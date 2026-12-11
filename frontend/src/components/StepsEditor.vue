@@ -2,7 +2,7 @@
 import { computed, nextTick, ref, watch } from "vue";
 import { ArrowDownOutlined, ArrowUpOutlined, DeleteOutlined, DownOutlined, OrderedListOutlined,
   PlayCircleOutlined, PlusOutlined, StopOutlined, SyncOutlined, DownloadOutlined } from "@antdv-next/icons";
-import { actionNames, kindNames, type PlanAction, type Target, type TargetKind } from "../domain/plan";
+import { operationName, kindNames, targetKinds, type Target, type TargetKind } from "../domain/plan";
 import { copySchedule, issueWithSchedule, scheduleText, type DraftIssue, type StepDraft } from "../domain/workflow-draft";
 import ScheduleEditor from "./ScheduleEditor.vue";
 import TargetPicker from "./TargetPicker.vue";
@@ -22,14 +22,12 @@ const canReuseTime = computed(() => {
     && previous.value?.schedules.every((rule) => !issueWithSchedule(rule));
 });
 const activeIssue = computed(() => props.issue?.step === selectedKey.value ? props.issue : undefined);
-const targetKinds = [
-  { value: "app", label: kindNames.app },
-  { value: "container", label: kindNames.container },
-];
 const icons = { start: PlayCircleOutlined, stop: StopOutlined, pull: DownloadOutlined,
   rebuild: SyncOutlined, update: SyncOutlined };
-const actions = computed<PlanAction[]>(() =>
-  active.value?.kind === "container" ? ["start", "stop", "pull", "rebuild", "update"] : ["start", "stop"]);
+const actions = computed(() => active.value?.kind === "container"
+  ? ["start", "stop", "pull"] as const : ["start", "stop"] as const);
+const usesOldRebuild = computed(() =>
+  active.value?.kind === "container" && (active.value.action === "rebuild" || active.value.action === "update"));
 
 watch(selectedKey, () => { showTargets.value = false; });
 
@@ -49,11 +47,11 @@ function remove(index: number) {
   if (removed.key === selectedKey.value) selectedKey.value = steps.value[Math.min(index, steps.value.length - 1)].key;
 }
 
-function changeKind(kind: string) {
+function changeKind(kind: string | number) {
   const step = active.value;
-  if (!step || (kind !== "app" && kind !== "container") || step.kind === kind) return;
+  if (!step || (kind !== "app" && kind !== "container" && kind !== "ikuai") || step.kind === kind) return;
   Object.assign(step, { kind, target: "", label: "" });
-  if (kind === "app" && step.action !== "start" && step.action !== "stop") step.action = "start";
+  if (step.action !== "start" && step.action !== "stop") step.action = "start";
 }
 
 function selectTarget(target: Target) {
@@ -105,12 +103,14 @@ defineExpose({ revealIssue });
             @click="selectedKey = step.key">
             <span class="workflow-number">{{ index + 1 }}</span>
             <span class="workflow-step-caption">
-              <strong><component :is="icons[step.action]" aria-hidden="true" /> {{ actionNames[step.action] }}
+              <strong><component :is="icons[step.action]" aria-hidden="true" /> {{ operationName(step) }}
                 <span v-if="step.target">{{ step.label || step.target }}</span>
               </strong>
               <small>{{ timeSummary(step) }}</small>
               <small v-if="!step.enabled">已停用</small>
-              <small v-if="!step.target" class="workflow-error">未选应用或容器</small>
+              <small v-else-if="step.kind === 'container' && (step.action === 'rebuild' || step.action === 'update')"
+                class="workflow-error">等待重建支持</small>
+              <small v-if="!step.target" class="workflow-error">未选择目标</small>
             </span>
           </button>
           <div class="workflow-step-controls">
@@ -132,14 +132,14 @@ defineExpose({ revealIssue });
         <h2>子任务 {{ activeIndex + 1 }}</h2>
       </div>
       <div class="workflow-input">
-        <h3>应用或容器</h3>
+        <h3>目标</h3>
         <a-button class="workflow-target-button" :danger="activeIssue?.field === 'target'"
           :aria-expanded="showTargets" @click="showTargets = !showTargets">
-          <span>{{ active.target ? (active.label || active.target) : '选择应用或容器' }}</span>
+          <span>{{ active.target ? (active.label || active.target) : '选择目标' }}</span>
           <small v-if="active.target">{{ kindNames[active.kind] }}</small>
           <DownOutlined aria-hidden="true" />
         </a-button>
-        <small v-if="activeIssue?.field === 'target'" class="workflow-error">请选择应用或容器</small>
+        <small v-if="activeIssue?.field === 'target'" class="workflow-error">请选择目标</small>
         <div v-show="showTargets" class="workflow-input workflow-target-panel">
           <a-segmented block :value="active.kind" :options="targetKinds" aria-label="目标类型" @change="changeKind" />
           <TargetPicker :kind="active.kind" :target="active.target" @select="selectTarget" @loaded="resolveTargets" />
@@ -148,13 +148,13 @@ defineExpose({ revealIssue });
       <div class="workflow-input">
         <h3>动作</h3>
         <a-radio-group v-model:value="active.action" button-style="solid">
-          <a-radio-button v-for="action in actions" :key="action" :value="action">{{ actionNames[action] }}</a-radio-button>
+          <a-radio-button v-if="usesOldRebuild" :value="active.action" disabled>{{ operationName(active) }}</a-radio-button>
+          <a-radio-button v-for="action in actions" :key="action" :value="action">
+            {{ operationName({ kind: active.kind, action }) }}
+          </a-radio-button>
         </a-radio-group>
-        <small v-if="active.action === 'rebuild'" class="workflow-hint">
-          需要先停止容器，并能读取单实例 Compose 原配置。重建后通过「启动」子任务启动。
-        </small>
-        <small v-if="active.action === 'update'" class="workflow-hint">
-          先拉取镜像。有变化时重建单实例 Compose 服务，并恢复容器原来的运行或停止状态。
+        <small v-if="usesOldRebuild" class="workflow-hint">
+          飞牛授权接口暂不支持此重建动作。可停用这条子任务，或改为飞牛已支持的动作。
         </small>
       </div>
       <template v-if="automatic">

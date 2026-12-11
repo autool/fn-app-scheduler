@@ -1,6 +1,6 @@
 # 版本发布
 
-1. 更新应用和前端的版本号，在 [CHANGELOG.md](../CHANGELOG.md) 增加对应版本的变更。
+1. 更新应用和前端的版本号，同步填写安装包 `manifest` 的 `changelog` 和 [CHANGELOG.md](../CHANGELOG.md)。
 2. 按 [从源码构建](../README.md#从源码构建) 打包，并在飞牛应用中心验证安装或升级。
 3. 在仓库根目录运行下方命令，路径改成待发布的 FPK。
 

@@ -2,7 +2,7 @@
 import { computed, ref, watch } from "vue";
 import { performAction } from "../api/planner";
 import { useTargetDirectory } from "../composables/targetDirectory";
-import { actionNames, executionOptions, savedName, type TaskAction, type TaskRequest } from "../domain/plan";
+import { operationName, executionOptions, savedName, type TaskAction, type TaskRequest } from "../domain/plan";
 
 const props = defineProps<{ pending: TaskRequest | null }>();
 const emit = defineEmits<{ close: []; completed: [action: TaskAction] }>();
@@ -19,7 +19,7 @@ const options = computed(() => [
   ...executionOptions(props.pending?.task.triggers ?? []).flatMap((option) => {
     const steps = enabledSteps.value.filter((step) => appliesTo(step, option.keys));
     if (!steps.length || option.whole && steps.length === enabledSteps.value.length) return [];
-    const actions = steps.slice(0, 2).map((step) => actionNames[step.action] + " " + targetName(step));
+    const actions = steps.slice(0, 2).map((step) => operationName(step) + " " + targetName(step));
     const remainder = steps.length > 2 ? ` 等 ${steps.length} 项` : "";
     return [{ ...option, label: option.label + " · " + actions.join("、") + remainder }];
   }),
@@ -36,7 +36,7 @@ const confirmText = computed(() => {
     return "现在检查「" + targetName(task) + "」的镜像更新？";
   }
   return action === "run" ? task.steps.length === 1
-    ? "现在" + actionNames[task.action] + "「" + targetName(task) + "」？" : "现在执行「" + savedName(task) + "」？"
+    ? "现在" + operationName(task) + "「" + targetName(task) + "」？" : "现在执行「" + savedName(task) + "」？"
     : "删除「" + savedName(task) + "」的计划？";
 });
 watch(() => props.pending, (request) => {
@@ -76,7 +76,7 @@ async function executeRequest() {
     </div>
     <ol class="manual-steps">
       <li v-for="(step, index) in executionSteps" :key="index">
-        <span>{{ actionNames[step.action] }} {{ targetName(step) }}</span>
+        <span>{{ operationName(step) }} {{ targetName(step) }}</span>
       </li>
     </ol>
   </template>

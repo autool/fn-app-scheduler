@@ -1,91 +1,84 @@
 #!/bin/bash
 set -eu
+umask 077
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-web_unit=fn-app-scheduler-web.service
-broker_unit=fn-app-scheduler-broker.service
+
+fail() {
+    echo "$1" >&2
+    if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
+        echo "$1" > "$TRIM_TEMP_LOGFILE" || true
+    fi
+    exit 1
+}
+
+if [ "$EUID" = 0 ] || [ "$EUID" != "${TRIM_UID:-$EUID}" ]; then
+    fail "定时启停必须使用飞牛分配的普通应用账号运行"
+fi
+
+python=/var/apps/python312/target/bin/python3
+server="$TRIM_APPDEST/server.py"
 web_socket="$TRIM_APPDEST/app.sock"
-broker_socket=/run/fn-app-scheduler/exec.sock
+database="$TRIM_PKGVAR/plan.sqlite3"
+pid_file="$TRIM_PKGTMP/scheduler.pid"
+log_file="$TRIM_PKGTMP/scheduler.log"
+
+exec 9>"$TRIM_PKGTMP/scheduler.lock"
+flock -x 9
+
+read_pid() {
+    local -a args=()
+    [ -f "$pid_file" ] && read -r pid < "$pid_file" || return 1
+    [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+    [ "$(stat -Lc '%u' "/proc/$pid" 2>/dev/null)" = "$EUID" ] || return 1
+    mapfile -d '' -t args 2>/dev/null < "/proc/$pid/cmdline" || return 1
+    [ "${#args[@]}" = 5 ] &&
+        [ "${args[0]}" = "$python" ] && [ "${args[1]}" = -IB ] &&
+        [ "${args[2]}" = "$server" ] && [ "${args[3]}" = "$web_socket" ] &&
+        [ "${args[4]}" = "$database" ]
+}
 
 status() {
-    systemctl is-active --quiet "$web_unit" &&
-        systemctl is-active --quiet "$broker_unit" &&
-        [ -S "$web_socket" ] && [ -S "$broker_socket" ] &&
+    read_pid && [ -S "$web_socket" ] &&
         [ "$(stat -Lc '%a' "$web_socket" 2>/dev/null)" = 666 ]
 }
 
-stop_unit() {
-    if [ "$(systemctl show "$1" --property=LoadState --value)" != not-found ]; then
-        systemctl stop "$1"
-    fi
-}
-
 stop_app() {
-    local result=0
-    stop_unit "$web_unit" || result=1
-    stop_unit "$broker_unit" || result=1
-    return "$result"
+    if read_pid; then
+        kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+        for ((attempt=0; attempt<50; attempt++)); do
+            if ! read_pid; then break; fi
+            sleep 0.2
+        done
+        if read_pid; then fail "定时启停服务停止超时"; fi
+    fi
+    rm -f -- "$pid_file" "$web_socket"
 }
 
 start_app() {
     if status; then return 0; fi
     stop_app
-    local uid gid broker docker_maintenance owner mode checked
-    uid="$(id -u "$TRIM_USERNAME")"
-    gid="$(getent group "$TRIM_GROUPNAME" | cut -d: -f3)"
-    [ "$uid" -gt 0 ] && [ "$gid" -gt 0 ] || return 1
-    broker="$(dirname "$(readlink -f -- "$0")")/broker.py"
-    docker_maintenance="$(dirname "$broker")/docker_maintenance.py"
-    if [ ! -x /usr/bin/python3 ] || [ ! -r "$broker" ] || [ ! -r "$docker_maintenance" ] ||
-        [ ! -x /var/apps/python312/target/bin/python3 ]; then
-        echo "缺少系统 Python、执行器或 Python 3.12 应用" >&2
-        return 1
+    [ -x "$python" ] || fail "请先安装并启动飞牛 Python 3.12 应用"
+    [ -w "$TRIM_APPDEST" ] && [ -x "$TRIM_APPDEST" ] &&
+        [ -w "$TRIM_PKGVAR" ] && [ -x "$TRIM_PKGVAR" ] ||
+        fail "应用账号无法写入网关套接字目录或运行数据目录"
+    if [ -e "$database" ] && { [ ! -r "$database" ] || [ ! -w "$database" ]; }; then
+        fail "应用账号无法读写已有计划数据库"
     fi
-    for checked in "$(dirname "$broker")" "$broker" "$docker_maintenance"; do
-        read -r owner mode < <(stat -Lc '%u %a' -- "$checked")
-        if [ "$owner" != 0 ] || (( 8#$mode & 022 )); then
-            echo "执行器安装路径必须由 root 管理且禁止其他用户写入" >&2
-            return 1
-        fi
-    done
-    if ! runuser -u "$TRIM_USERNAME" -g "$TRIM_GROUPNAME" -- test -w "$TRIM_APPDEST" ||
-        ! runuser -u "$TRIM_USERNAME" -g "$TRIM_GROUPNAME" -- test -w "$TRIM_PKGVAR" ||
-        ! runuser -u "$TRIM_USERNAME" -g "$TRIM_GROUPNAME" -- test -x "$TRIM_PKGVAR"; then
-        echo "应用账号无法写入网关套接字目录或运行数据目录" >&2
-        return 1
-    fi
-    /usr/bin/python3 -IB "$broker" --prepare-plan-database "$TRIM_PKGVAR" "$uid" "$gid" || return 1
-    # Run the privileged executor from the lifecycle directory.
-    systemd-run --unit="$broker_unit" --collect --property=Type=exec \
-        --property=RuntimeDirectory=fn-app-scheduler --property=RuntimeDirectoryMode=0755 \
-        --property=Restart=on-failure --property=RestartSec=2 \
-        /usr/bin/python3 -IB "$broker" "$broker_socket" "$uid" "$gid" || return 1
 
-    for ((attempt=0; attempt<30; attempt++)); do
-        if [ -S "$broker_socket" ]; then break; fi
+    nohup setsid "$python" -IB "$server" "$web_socket" "$database" \
+        </dev/null >"$log_file" 2>&1 9>&- &
+    local launched=$!
+    echo "$launched" > "$pid_file"
+    for ((attempt=0; attempt<50; attempt++)); do
+        if status; then return 0; fi
+        if ! kill -0 "$launched" 2>/dev/null; then break; fi
         sleep 0.2
     done
-    if [ ! -S "$broker_socket" ]; then
-        stop_app
-        echo "本机执行器启动超时" >&2
-        return 1
-    fi
-
-    if systemd-run --unit="$web_unit" --collect --property=Type=exec \
-        --property=Restart=on-failure --property=RestartSec=2 --property=NoNewPrivileges=yes \
-        --property=TimeoutStopSec=10 --uid="$TRIM_USERNAME" --gid="$TRIM_GROUPNAME" \
-        /var/apps/python312/target/bin/python3 -IB "$TRIM_APPDEST/server.py" \
-        "$web_socket" "$broker_socket" "$TRIM_PKGVAR/plan.sqlite3"; then
-        for ((attempt=0; attempt<30; attempt++)); do
-            if status; then return 0; fi
-            sleep 0.2
-        done
-    fi
     stop_app
-    echo "定时启停服务启动失败，详情见 fn-app-scheduler-web 和 fn-app-scheduler-broker 日志" >&2
-    return 1
+    fail "定时启停服务启动失败，详情见 $log_file"
 }
 
-case "$1" in
+case "${1:-}" in
     start) start_app ;;
     stop) stop_app ;;
     status) if status; then exit 0; else exit 3; fi ;;

@@ -30,7 +30,7 @@ const issue = computed<DraftIssue | undefined>(() => {
   if (!submitted.value) return;
   const issue = firstDraftIssue(draftSteps.value, !manual.value);
   if (!useTemplate.value) return issue;
-  if (issue) return { ...issue, message: issue.field === "target" ? "请选择应用或容器"
+  if (issue) return { ...issue, message: issue.field === "target" ? "请选择目标"
     : issue.step === 1 ? "请填写启动时间" : "请填写停止时间" };
   if (template.value.start === template.value.stop) {
     return { step: 2, field: "schedule", message: "启动时间和停止时间应分开设置" };
@@ -109,7 +109,7 @@ async function save() {
     <div class="workflow-settings">
       <div class="workflow-input">
         <label for="task-name">任务名称</label>
-        <a-input id="task-name" v-model:value="name" :maxlength="60" placeholder="选填，默认使用第一个应用或容器的名称" />
+        <a-input id="task-name" v-model:value="name" :maxlength="60" placeholder="选填，默认使用第一个目标的名称" />
       </div>
       <div class="workflow-flags">
         <a-checkbox v-if="!useTemplate" v-model:checked="manual">仅手动执行</a-checkbox>

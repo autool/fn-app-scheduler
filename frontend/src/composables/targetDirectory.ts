@@ -17,7 +17,7 @@ function createDirectory() {
       targets[kind] = new Map(items.map((item) => [item.id, item]));
     }).catch(() => {
       // 目标后来被卸载或暂时无法列出时，保留现有名称或显示目标标识。
-      targets[kind] ??= new Map();
+      if (kind !== "ikuai") targets[kind] ??= new Map();
     }).finally(() => loading.delete(kind));
     loading.set(kind, request);
     return request;
@@ -28,7 +28,8 @@ function createDirectory() {
   }
 
   function targetName({ kind, target }: TargetReference) {
-    return targets[kind]?.get(target)?.label || target;
+    const fallback = kind === "ikuai" ? "端口映射 #" + target.split("-").at(-1) : target;
+    return targets[kind]?.get(target)?.label || fallback;
   }
 
   return { prepare, targetName };

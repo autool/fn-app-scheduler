@@ -18,7 +18,7 @@ test("daily template creates two independent actions for the selected container"
 test("new steps reuse the chosen target and require a separately entered time", () => {
   const start = newStep(1);
   assert.deepEqual(firstDraftIssue([start], true), {
-    step: 1, field: "target", message: "第 1 条子任务请选择应用或容器",
+    step: 1, field: "target", message: "第 1 条子任务请选择目标",
   });
   Object.assign(start, { target: "trim.media", label: "影视" });
   assert.ok("times" in start.schedules[0]);

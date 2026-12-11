@@ -8,7 +8,7 @@ defineProps<{ clock: string; appIcon: string }>();
 <section aria-labelledby="page-title">
   <a-card class="about-card" variant="borderless">
     <h2 class="about-brand"><img :src="appIcon" alt="">定时启停</h2>
-    <p>给飞牛应用和 Docker 容器设定启动、停止时间。关掉网页后，任务仍由 NAS 执行。</p>
+    <p>给飞牛应用、Docker 容器和爱快端口映射设定启停时间。关闭网页后，任务仍由 NAS 执行。</p>
     <a-descriptions :column="1" size="small">
       <a-descriptions-item label="版本">v{{ version }}</a-descriptions-item>
       <a-descriptions-item label="开发者">

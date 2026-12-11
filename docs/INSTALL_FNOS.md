@@ -2,7 +2,7 @@
 
 ## 安装
 
-需要 fnOS 1.1.3100 或更新版本，并在飞牛应用中心安装 Python 3.12。需要管理容器时，先启动飞牛的 Docker 服务。
+需要 fnOS 1.1.3100 或更新版本，并在飞牛应用中心安装 Python 3.12。
 
 1. 下载安装包，选择扩展名为 `.fpk` 的附件。 [GitHub Releases](https://github.com/autool/fn-app-scheduler/releases/latest)
 2. 用飞牛管理员账号打开 **应用中心 → 手动安装**，选择下载的文件。

@@ -27,6 +27,9 @@ from schedule_rules import (held, legacy_workflow, manual_execution_keys, matchi
 from container_icons import ContainerIcons
 from plan_backup import inspect_backup
 from failure_notifications import Destination, FailureNotifications, failure_text, load_webhook
+from ikuai import Ikuai, configuration
+from fnos_apps import command as app_command, execute as execute_app
+from fnos_docker import ACTIONS as DOCKER_ACTIONS, AUTH_REQUIRED, UNSUPPORTED, Docker, local_address
 
 
 PREFIX = "/app/fn-app-scheduler"
@@ -38,8 +41,7 @@ ANSI_ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 CLI_SPINNER = re.compile(r"(?i)(?<!\S)[\\|/-][ \t]*(?:starting|stopping)\.*(?!\S)")
 GATEWAY_UNITS = {"trim_open_gateway.service", "trim_http_cgi.service"}
 TASK_COLUMNS = "name,kind,target,action,time,days,enabled,owner,workflow"
-# 执行器以 Base64 返回原图，上限为 2 MiB，再预留 JSON 包装的空间。
-APP_ICON_RESPONSE_LIMIT = 2_800_000
+APP_AUTH_REQUIRED = "飞牛应用中心拒绝本机包账号，请在设置的「飞牛授权」中勾选「应用中心」"
 
 
 def administrator(headers):
@@ -99,6 +101,10 @@ class Plan:
         self.path = path
         self.changed = threading.Condition()
         self.notifications = FailureNotifications()
+        self.ikuai_lock = threading.Lock()
+        self.docker = Docker(Path(path).parent / "fnos-cli")
+        self.docker_setup_lock = threading.Lock()
+        self.docker_pending = None
         with self.connection() as db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS tasks (
@@ -130,8 +136,15 @@ class Plan:
                     id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL,
                     enabled INTEGER NOT NULL, url TEXT NOT NULL UNIQUE, secret TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS ikuai_connection (
+                    id INTEGER PRIMARY KEY CHECK(id=1), url TEXT NOT NULL, token TEXT NOT NULL,
+                    tls_insecure INTEGER NOT NULL DEFAULT 0
+                );
             """)
             db.execute("BEGIN IMMEDIATE")
+            ikuai_columns = {row["name"] for row in db.execute("PRAGMA table_info(ikuai_connection)")}
+            if "tls_insecure" not in ikuai_columns:
+                db.execute("ALTER TABLE ikuai_connection ADD COLUMN tls_insecure INTEGER NOT NULL DEFAULT 0")
             task_columns = {row["name"] for row in db.execute("PRAGMA table_info(tasks)")}
             if "last_run" not in task_columns:
                 db.execute("ALTER TABLE tasks ADD COLUMN last_run TEXT")
@@ -164,7 +177,150 @@ class Plan:
                                        load_webhook(row["url"], row["secret"]))
                 for row in db.execute("SELECT * FROM notification_destinations ORDER BY id")
             }
+            device = db.execute("SELECT url,token,tls_insecure FROM ikuai_connection WHERE id=1").fetchone()
+            self.ikuai = Ikuai(device["url"], device["token"], bool(device["tls_insecure"])) if device else None
         self.tasks, self.runs, self.queued = state
+
+    def ikuai_status(self):
+        with self.ikuai_lock:
+            return {"url": self.ikuai.url if self.ikuai else "", "configured": self.ikuai is not None,
+                    "tls_insecure": bool(self.ikuai and self.ikuai.tls_insecure)}
+
+    def configure_ikuai(self, data, *, test_only=False):
+        with self.ikuai_lock:
+            device = configuration(data, self.ikuai)
+            rules, total = device.rules_page()
+            for rule in rules:
+                device.target(rule)
+            if not test_only:
+                with self.connection() as db:
+                    db.execute("INSERT OR REPLACE INTO ikuai_connection VALUES (1,?,?,?)",
+                               (device.url, device.token, device.tls_insecure))
+                self.ikuai = device
+            return {"rule_count": total, "visible_count": len(rules)}
+
+    def ikuai_targets(self):
+        with self.ikuai_lock:
+            if self.ikuai is None:
+                raise ValueError("请先在设置中连接爱快路由器")
+            return self.ikuai.targets()
+
+    @staticmethod
+    def docker_setting(db):
+        row = db.execute("SELECT value FROM scheduler_state WHERE key='docker_connection'").fetchone()
+        return json.loads(row["value"]) if row else None
+
+    def docker_connection(self):
+        with self.connection() as db:
+            return self.docker_setting(db)
+
+    def docker_status(self):
+        connection = self.docker_connection()
+        return {"configured": connection is not None, "url": connection["url"] if connection else "",
+                "tls_insecure": bool(connection and connection["tls_insecure"]),
+                "docker": bool(connection and connection.get("docker", True)),
+                "app_center": bool(connection and connection.get("app_center"))}
+
+    def docker_targets(self):
+        connection = self.docker_connection()
+        if not connection or not connection.get("docker", True):
+            raise ValueError(AUTH_REQUIRED)
+        return [{key: value for key, value in item.items() if key != "container_id"}
+                for item in self.docker.targets(connection["url"], connection["tls_insecure"])]
+
+    def check_fnos_access(self, url, tls_insecure):
+        count = None
+        docker_error = app_center_error = ""
+        try:
+            count = len(self.docker.targets(url, tls_insecure))
+        except ValueError as error:
+            docker_error = str(error)
+        try:
+            self.docker.run("app", "list", address=url, tls_insecure=tls_insecure)
+        except ValueError as error:
+            app_center_error = str(error)
+        access = {"docker": count is not None, "app_center": not app_center_error}
+        if not any(access.values()):
+            raise ValueError(f"应用中心：{app_center_error}。Docker：{docker_error}")
+        return access, count
+
+    def configure_docker(self, action, data, owner):
+        with self.docker_setup_lock:
+            if action == "begin":
+                url, tls_insecure = data.get("url"), data.get("tls_insecure", False)
+                host, port = local_address(url)
+                if type(tls_insecure) is not bool:
+                    raise ValueError("证书选项无效")
+                url = f"https://{f'[{host}]' if ':' in host else host}:{port}"
+                authorization = self.docker.begin(url, tls_insecure)
+                self.docker_pending = (owner, url, tls_insecure, time.monotonic() + 300)
+                return {"authorization_url": authorization}
+            if action == "confirm":
+                pending = self.docker_pending
+                if not pending or pending[0] != owner or pending[3] <= time.monotonic():
+                    raise ValueError("请重新生成飞牛授权链接")
+                _, url, tls_insecure, _ = pending
+                self.docker.confirm(url, tls_insecure, data.get("code"))
+                self.docker_pending = None
+                access, count = self.check_fnos_access(url, tls_insecure)
+                with self.write() as db:
+                    db.execute("INSERT OR REPLACE INTO scheduler_state VALUES ('docker_connection',?)",
+                               (dump({"url": url, "tls_insecure": tls_insecure} | access),))
+                return self.docker_status() | {"count": count}
+            if action == "check":
+                connection = self.docker_connection()
+                if not connection:
+                    raise ValueError("请先完成飞牛授权")
+                access, count = self.check_fnos_access(connection["url"], connection["tls_insecure"])
+                detected = {name: True for name, allowed in access.items() if allowed and not connection.get(name, name == "docker")}
+                if detected:
+                    with self.write() as db:
+                        db.execute("UPDATE scheduler_state SET value=? WHERE key='docker_connection'",
+                                   (dump(connection | detected),))
+                return self.docker_status() | access | {"count": count}
+            with self.write() as db:
+                db.execute("DELETE FROM scheduler_state WHERE key='docker_connection'")
+            self.docker_pending = None
+            self.docker.run("logout")
+            return self.docker_status()
+
+    def execute_step(self, kind, action, target):
+        if kind == "ikuai":
+            if action not in ("start", "stop"):
+                return False, "爱快端口映射只支持启用或停用", None
+            with self.ikuai_lock:
+                if self.ikuai is None:
+                    return False, "请先在设置中连接爱快路由器", None
+                try:
+                    return True, self.ikuai.set_rule(target, action == "start"), None
+                except ValueError as error:
+                    return False, str(error), None
+        if kind == "container":
+            connection = self.docker_connection()
+            if not connection or not connection.get("docker", True):
+                return False, AUTH_REQUIRED, None
+            try:
+                return True, self.docker.execute(connection["url"], connection["tls_insecure"], action, target), None
+            except ValueError as error:
+                return False, str(error), None
+        request = {"kind": kind, "action": action, "target": target}
+        app_command(request)
+        connection = self.docker_connection()
+        if not (connection and connection.get("app_center")):
+            reply = execute_app(request)
+            output = reply["message"].casefold()
+            denied = ("rpcbroker" in output and "permission denied" in output
+                      or reply["message"] in ("应用账号无权运行 appcenter-cli", "找不到飞牛的 appcenter-cli"))
+            if reply["ok"] or not denied:
+                return reply["ok"], reply["message"], reply.get("exit_code")
+            if not connection:
+                return False, APP_AUTH_REQUIRED, reply.get("exit_code")
+        try:
+            self.docker.run("app", action, target, "--yes", address=connection["url"],
+                            tls_insecure=connection["tls_insecure"], timeout=180, json_output=False)
+        except ValueError as error:
+            return False, str(error), None
+        return True, f"飞牛应用中心已完成{'启动' if action == 'start' else '停止'}请求", None
 
     def active_destinations(self):
         with self.changed:
@@ -249,6 +405,8 @@ class Plan:
 
     @staticmethod
     def read_state(db):
+        connection = Plan.docker_setting(db)
+        docker_connected = bool(connection and connection.get("docker", True))
         tasks = []
         for row in db.execute("""
             SELECT tasks.*, task_timing.pause_until, task_timing.skip_slot
@@ -256,6 +414,13 @@ class Plan:
         """):
             task = dict(row)
             task["workflow"] = json.loads(task["workflow"]) if task["workflow"] else legacy_workflow(task)
+            container_steps = [step for step in task["workflow"]["steps"]
+                               if step["kind"] == "container" and step.get("enabled", True)]
+            if any(step["action"] not in DOCKER_ACTIONS for step in container_steps):
+                task["block_reason"] = UNSUPPORTED
+            elif container_steps and not docker_connected:
+                task["block_reason"] = AUTH_REQUIRED
+            task["blocked"] = "block_reason" in task
             tasks.append(task)
         runs = []
         for row in db.execute("SELECT * FROM runs ORDER BY id DESC LIMIT 100"):
@@ -433,6 +598,8 @@ class Plan:
             task = next((task for task in self.tasks if task["id"] == task_id), None)
             if task is None:
                 raise ValueError("找不到此任务")
+            if task["blocked"]:
+                raise ValueError(task["block_reason"])
             workflow = task["workflow"]
             keys = None if trigger_id is None else manual_execution_keys(workflow["triggers"], trigger_id)
             steps = selected_steps(workflow["steps"], keys)
@@ -536,20 +703,6 @@ class Plan:
         return True
 
 
-def request_broker(path, kind, action, target=None):
-    try:
-        with socket.socket(socket.AF_UNIX) as conn:
-            conn.settimeout({"pull": 910, "rebuild": 270, "update": 1200}.get(action, 55))
-            conn.connect(path)
-            conn.sendall(json.dumps({"kind": kind, "action": action, "target": target}).encode() + b"\n")
-            with conn.makefile("rb") as response:
-                limit = APP_ICON_RESPONSE_LIMIT if action in ("icon", "icon-alternate") else 1024 * 1024
-                line = response.readline(limit)
-        return json.loads(line)
-    except (OSError, ValueError):
-        return {"ok": False, "message": "无法取得本机执行器的结果，请检查应用日志与目标状态"}
-
-
 class Server(socketserver.ThreadingMixIn, socketserver.TCPServer):
     address_family = getattr(socket, "AF_UNIX", None)
     daemon_threads = True
@@ -630,6 +783,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.json(200, self.server.plan.snapshot() | {"user": gateway_profile(self.headers, owner)})
         if route == "api/notifications":
             return self.json(200, self.server.plan.notification_status())
+        if route == "api/ikuai":
+            return self.json(200, self.server.plan.ikuai_status())
+        if route == "api/docker":
+            return self.json(200, self.server.plan.docker_status())
         if route == "api/preview":
             query = parse_qs(urlsplit(self.path).query)
             now = dt.datetime.now().astimezone()
@@ -646,18 +803,27 @@ class Handler(BaseHTTPRequestHandler):
             if icon:
                 return self.send(200, *icon, "private, max-age=86400")
             return self.json(404, {"error": "未找到对应图标"})
-        if route in ("api/targets/app", "api/targets/container"):
-            result = self.server.broker(route.rsplit("/", 1)[1], "list")
-            return self.json(200, result)
+        if route in ("api/targets/app", "api/targets/container", "api/targets/ikuai"):
+            return self.json(200, self.targets(route.rsplit("/", 1)[1]))
         icon = re.fullmatch(r"api/targets/app/([A-Za-z0-9][A-Za-z0-9_.-]{0,127})/(icon|icon-alternate)", route)
         if icon:
-            result = self.server.broker("app", icon[2], icon[1])
+            result = execute_app({"kind": "app", "action": icon[2], "target": icon[1]})
             if result.get("ok") and result.get("type") in (
                     "image/png", "image/jpeg", "image/webp", "image/svg+xml", "image/gif", "image/x-icon"):
                 return self.send(200, base64.b64decode(result["data"], validate=True),
                                  result["type"], "private, max-age=900")
             return self.json(404, {"error": "没有应用图标"})
         return self.json(404, {"error": "接口不存在"})
+
+    def targets(self, kind):
+        if kind == "ikuai":
+            return {"ok": True, "items": self.server.plan.ikuai_targets()}
+        if kind == "container":
+            try:
+                return {"ok": True, "items": self.server.plan.docker_targets()}
+            except ValueError as error:
+                return {"ok": False, "message": str(error)}
+        return execute_app({"kind": "app", "action": "list"})
 
     def post_route(self, route, owner):
         if (self.headers.get_all("X-Powerplan-Request", []) != ["1"]
@@ -672,6 +838,12 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(data, dict):
             raise ValueError("请求格式不正确")
         plan = self.server.plan
+        docker_action = re.fullmatch(r"api/docker/(begin|confirm|check|disconnect)", route)
+        if docker_action:
+            return self.json(200, plan.configure_docker(docker_action[1], data, owner))
+        if route in ("api/ikuai", "api/ikuai/test"):
+            check = plan.configure_ikuai(data, test_only=route.endswith("/test"))
+            return self.json(200, plan.ikuai_status() | check)
         if route == "api/notifications":
             plan.save_notifications(data)
             return self.json(200, plan.notification_status())
@@ -687,7 +859,7 @@ class Handler(BaseHTTPRequestHandler):
                 plan.change_destination(destination_id, action, data)
             return self.json(200, plan.notification_status())
         if import_route:
-            plans, info = inspect_backup(data, lambda kind: self.server.broker(kind, "list"))
+            plans, info = inspect_backup(data, self.targets)
             if route.endswith("/preview"):
                 return self.json(200, info)
             if info["missing"]:
@@ -739,33 +911,28 @@ def startup_recovery(plan):
         print(f"开机恢复未执行 {error}", file=sys.stderr)
 
 
-def work(plan, broker):
-    def run(kind, action, target):
-        reply = broker(kind, action, target)
-        return reply["ok"], reply["message"], reply.get("exit_code")
-
+def work(plan):
     while True:
         plan.wait_for_work()
         try:
-            plan.run_one(run)
+            plan.run_one(plan.execute_step)
         except sqlite3.Error as error:
             print(f"任务队列暂不可用 {error}", file=sys.stderr)
             time.sleep(1)
 
 
 if __name__ == "__main__":
-    web_socket, broker_socket, database = sys.argv[1:]
+    if os.geteuid() == 0:
+        sys.exit("定时启停必须使用飞牛分配的普通应用账号运行")
+    web_socket, database = sys.argv[1:]
     os.umask(0o077)
     Path(web_socket).unlink(missing_ok=True)
     plan = Plan(database)
     with Server(web_socket, Handler) as server:
         server.plan = plan
         server.container_icons = ContainerIcons()
-        def broker(kind, action, target=None):
-            return request_broker(broker_socket, kind, action, target)
-        server.broker = broker
         threading.Thread(target=schedule, args=(server.plan,), daemon=True).start()
-        threading.Thread(target=work, args=(server.plan, broker), daemon=True).start()
+        threading.Thread(target=work, args=(server.plan,), daemon=True).start()
         threading.Thread(target=plan.notifications.work, args=(plan.active_destinations,), daemon=True).start()
         threading.Thread(target=startup_recovery, args=(server.plan,), daemon=True).start()
         os.chmod(web_socket, 0o666)

@@ -47,6 +47,42 @@ export function getDashboard() {
   return request<DashboardState>("state");
 }
 
+export interface IkuaiConnection {
+  url: string;
+  configured: boolean;
+  tls_insecure: boolean;
+}
+
+export function getIkuaiConnection() {
+  return request<IkuaiConnection>("ikuai");
+}
+
+export function configureIkuai(url: string, token: string, tls_insecure: boolean, testOnly: boolean) {
+  return request<IkuaiConnection & { rule_count: number | null; visible_count: number }>(
+    testOnly ? "ikuai/test" : "ikuai", { url, token, tls_insecure });
+}
+
+export interface DockerConnection {
+  url: string;
+  configured: boolean;
+  tls_insecure: boolean;
+  docker: boolean;
+  app_center: boolean;
+  count?: number | null;
+}
+
+export function getDockerConnection() {
+  return request<DockerConnection>("docker");
+}
+
+export function beginDockerAuthorization(url: string, tls_insecure: boolean) {
+  return request<{ authorization_url: string }>("docker/begin", { url, tls_insecure });
+}
+
+export function changeDockerConnection(action: "confirm" | "check" | "disconnect", code: string) {
+  return request<DockerConnection>("docker/" + action, action === "confirm" ? { code } : {});
+}
+
 export function getNotifications() {
   return request<NotificationSettings>("notifications");
 }

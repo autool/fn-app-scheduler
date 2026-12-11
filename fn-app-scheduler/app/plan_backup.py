@@ -1,4 +1,4 @@
-"""校验计划备份并向本机目标列表核对应用和容器。"""
+"""校验计划备份并核对本版本可执行的目标。"""
 
 from schedule_rules import validate_plan
 
@@ -20,7 +20,8 @@ def inspect_backup(data, list_targets):
             raise ValueError(f"第 {index} 条计划：{error}") from None
         plans.append((name, workflow))
         for step in workflow["steps"]:
-            requested.setdefault(step["kind"], set()).add(step["target"])
+            if step["kind"] != "container":
+                requested.setdefault(step["kind"], set()).add(step["target"])
     missing, available = [], {}
     for kind, ids in requested.items():
         result = list_targets(kind)

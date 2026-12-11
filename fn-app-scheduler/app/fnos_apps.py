@@ -1,24 +1,16 @@
-"""Local privileged executor for the package's dedicated account."""
+"""Discover and control fnOS applications with the current package account."""
 
 import base64
-from contextlib import ExitStack
 import json
 import os
 import re
-import socket
-import socketserver
 import stat
-import struct
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
+from contextlib import ExitStack
 from itertools import islice
 from pathlib import Path
-
-if __name__ == "__main__":
-    # 只将生命周期脚本所属的受保护目录加入隔离解释器。
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-from docker_maintenance import maintain
 
 
 ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
@@ -40,29 +32,6 @@ DESKTOP_ICON_SIZES = (64, 96, 72, 128, 256, 48, 32, 24, 16, 512)
 MAX_ICON_BYTES = 2 * 1024 * 1024
 MAX_UI_CONFIG_BYTES = 256 * 1024
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".ico", ".svg"}
-DOCKER_HOST = ["docker", "--host", "unix:///var/run/docker.sock"]
-DOCKER = DOCKER_HOST + ["container"]
-COMMAND_ENV = {
-    "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-    "HOME": "/root",
-    "LANG": "C.UTF-8",
-}
-
-
-def command(request):
-    kind, action, target = (request.get(key) for key in ("kind", "action", "target"))
-    if kind not in ("app", "container"):
-        raise ValueError("无效的目标类型")
-    if action == "list" and kind == "container":
-        return DOCKER + ["ls", "--all", "--no-trunc", "--format", "{{json .}}"]
-    if action not in ("start", "stop") or not isinstance(target, str) or not ID.fullmatch(target):
-        raise ValueError("无效的操作或目标标识")
-    if kind == "app":
-        if target.lower() in PROTECTED_APPS:
-            raise ValueError("此应用是调度器或其必需组件")
-        return ["appcenter-cli", action, target]
-    options = ["--timeout", "20"] if action == "stop" else []
-    return DOCKER + [action] + options + ["--", target]
 
 
 def unquote(value):
@@ -382,9 +351,16 @@ def read_app_icon(root, target, *, alternate=False):
     return None
 
 
-def invoke(args, timeout):
-    return subprocess.run(args, cwd="/", env=COMMAND_ENV, capture_output=True,
-                          encoding="utf-8", errors="replace", timeout=timeout)
+def command(request):
+    target = request.get("target")
+    action = request.get("action")
+    if request.get("kind") != "app":
+        raise ValueError("无效的目标类型")
+    if action not in ("start", "stop") or not isinstance(target, str) or not ID.fullmatch(target):
+        raise ValueError("无效的操作或目标标识")
+    if target.lower() in PROTECTED_APPS:
+        raise ValueError("此应用是调度器或其必需组件")
+    return ["appcenter-cli", action, target]
 
 
 def execute(request):
@@ -395,107 +371,26 @@ def execute(request):
             return {"ok": False, "message": "没有应用图标"}
         content_type, data = icon
         return {"ok": True, "type": content_type, "data": base64.b64encode(data).decode("ascii")}
-    if request.get("kind") == "app" and request.get("action") == "list":
+    if request.get("kind") == "app" and action == "list":
         try:
             return {"ok": True, "items": installed_apps(APP_ROOT)}
         except OSError:
-            return {"ok": False, "message": "无法读取飞牛的已安装应用清单"}
-    maintenance = request.get("kind") == "container" and action in ("pull", "rebuild", "update")
-    args = DOCKER_HOST if maintenance else command(request)
+            return {"ok": False, "message": "应用账号无法读取飞牛的已安装应用清单"}
+
+    args = command(request)
     try:
-        if maintenance:
-            result = maintain(lambda parts, timeout: invoke(args + parts, timeout),
-                              request["action"], request.get("target"))
-        else:
-            result = invoke(args, 50)
+        result = subprocess.run(args, cwd="/",
+                                env={"PATH": "/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin",
+                                     "LANG": "C.UTF-8"},
+                                capture_output=True, encoding="utf-8", errors="replace", timeout=50)
     except FileNotFoundError:
-        return {"ok": False, "message": f"找不到 {args[0]}，请检查飞牛应用中心或 Docker"}
+        return {"ok": False, "message": "找不到飞牛的 appcenter-cli"}
+    except PermissionError:
+        return {"ok": False, "message": "应用账号无权运行 appcenter-cli"}
     except subprocess.TimeoutExpired:
         return {"ok": False, "message": "执行超时，请查看目标状态"}
 
-    if result.returncode or request["action"] != "list":
-        output = "\n".join(line for line in (result.stdout.strip(), result.stderr.strip()) if line)
-        reported_error = request["kind"] == "app" and "[error]" in output.casefold()
-        ok = result.returncode == 0 and not reported_error
-        return {"ok": ok, "message": output[-12000:] or ("" if ok else f"退出码 {result.returncode}"),
-                "exit_code": result.returncode}
-    rows = (json.loads(line) for line in result.stdout.splitlines() if line.strip())
-    items = [{"id": row["Names"], "label": row["Names"], "state": row.get("State", ""),
-              "image": row.get("Image", "")}
-             for row in rows if ID.fullmatch(row["Names"])]
-    return {"ok": True, "items": sorted(items, key=lambda item: item["label"].casefold())}
-
-
-class Request(socketserver.StreamRequestHandler):
-    def handle(self):
-        size = struct.calcsize("3i")
-        _, uid, _ = struct.unpack("3i", self.request.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, size))
-        if uid != self.server.client_uid:
-            return
-        self.connection.settimeout(3)
-        try:
-            raw = self.rfile.readline(4097)
-            if len(raw) > 4096 or not raw.endswith(b"\n"):
-                return
-            request = json.loads(raw)
-            if not isinstance(request, dict):
-                raise ValueError("请求格式错误")
-            result = execute(request)
-        except (ValueError, OSError, KeyError) as error:
-            result = {"ok": False, "message": str(error)[:300]}
-        self.wfile.write(json.dumps(result, ensure_ascii=False).encode("utf-8") + b"\n")
-
-
-class Broker(socketserver.ThreadingMixIn, socketserver.TCPServer):
-    address_family = getattr(socket, "AF_UNIX", None)
-    daemon_threads = True
-    request_queue_size = 64
-
-    def server_bind(self):
-        self.socket.bind(self.server_address)
-
-
-def prepare_plan_database(directory, uid, gid):
-    """恢复本应用数据库及 SQLite 辅助文件的属主，保留原有任务和事务。"""
-    path = Path(directory).resolve(strict=True)
-    if uid <= 0 or gid <= 0 or not re.fullmatch(r"/vol[0-9]+/@appdata/fn-app-scheduler", path.as_posix()):
-        raise ValueError("应用数据目录或运行账号无效")
-    with ExitStack() as resources:
-        directory_fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        resources.callback(os.close, directory_fd)
-        files = []
-        for suffix in ("", "-journal", "-wal", "-shm"):
-            name = "plan.sqlite3" + suffix
-            try:
-                descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
-            except FileNotFoundError:
-                continue
-            resources.callback(os.close, descriptor)
-            info = os.fstat(descriptor)
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid not in (0, uid):
-                raise ValueError(f"{name} 的类型或属主异常")
-            files.append((descriptor, info))
-        for descriptor, info in files:
-            if (info.st_uid, info.st_gid) != (uid, gid):
-                os.fchown(descriptor, uid, gid)
-            if stat.S_IMODE(info.st_mode) != 0o600:
-                os.fchmod(descriptor, 0o600)
-
-
-if __name__ == "__main__":
-    if sys.argv[1:2] == ["--prepare-plan-database"]:
-        _, _, directory, uid, gid = sys.argv
-        try:
-            prepare_plan_database(directory, int(uid), int(gid))
-        except (OSError, ValueError) as error:
-            sys.exit(f"无法准备任务数据库：{error}")
-        sys.exit(0)
-
-    path, uid, gid = sys.argv[1:]
-    Path(path).unlink(missing_ok=True)
-    os.umask(0o077)
-    with Broker(path, Request) as server:
-        server.client_uid = int(uid)
-        os.chown(path, 0, int(gid))
-        os.chmod(path, 0o660)
-        server.serve_forever()
+    output = "\n".join(line for line in (result.stdout.strip(), result.stderr.strip()) if line)
+    ok = result.returncode == 0 and "[error]" not in output.casefold()
+    return {"ok": ok, "message": output[-12000:] or ("" if ok else f"退出码 {result.returncode}"),
+            "exit_code": result.returncode}

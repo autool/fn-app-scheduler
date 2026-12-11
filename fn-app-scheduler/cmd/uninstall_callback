@@ -13,3 +13,4 @@ if [ -z "${TRIM_PKGVAR:-}" ] || ! CDPATH= cd -P -- "$TRIM_PKGVAR" ||
 fi
 
 rm -f -- plan.sqlite3 plan.sqlite3-wal plan.sqlite3-shm plan.sqlite3-journal
+rm -rf -- fnos-cli

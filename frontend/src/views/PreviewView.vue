@@ -3,7 +3,7 @@ import { computed, onMounted, ref } from "vue";
 import { LeftOutlined, ReloadOutlined, RightOutlined } from "@antdv-next/icons";
 import { getPreview } from "../api/planner";
 import { useTargetDirectory } from "../composables/targetDirectory";
-import { actionNames, planTime, type PreviewEntry, type PreviewPage } from "../domain/plan";
+import { operationName, planTime, type PreviewEntry, type PreviewPage } from "../domain/plan";
 
 const data = ref<PreviewPage | null>(null);
 const anchors = ref<(string | undefined)[]>([undefined]);
@@ -67,7 +67,7 @@ onMounted(() => { void load("refresh"); });
           <time v-else-if="column.key === 'time'" :datetime="record.at">{{ planTime(record.at) }}</time>
           <template v-else-if="column.key === 'steps'">
             <ul class="preview-actions">
-              <li v-for="(step, position) in record.steps" :key="position">{{ actionNames[step.action] }} {{ targetName(step) }}</li>
+              <li v-for="(step, position) in record.steps" :key="position">{{ operationName(step) }} {{ targetName(step) }}</li>
             </ul>
             <a-tag v-if="record.conflicts.length" color="warning">时间冲突 · {{ conflictingNames(record) }}</a-tag>
           </template>

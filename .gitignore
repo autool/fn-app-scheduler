@@ -5,4 +5,5 @@ __pycache__/
 *.sqlite3*
 frontend/node_modules/
 fn-app-scheduler/app/web/
+fn-app-scheduler/app/vendor/fnos-cli/
 /dist/

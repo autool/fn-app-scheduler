@@ -1,4 +1,4 @@
-export type TargetKind = "app" | "container";
+export type TargetKind = "app" | "container" | "ikuai";
 export type PlanAction = "start" | "stop" | "pull" | "rebuild" | "update";
 export type TaskAction = "run" | "delete";
 export type RunState = "queued" | "running" | "success" | "failure" | "skipped" | "unknown";
@@ -9,6 +9,7 @@ export interface Target {
   icon?: boolean;
   state?: string;
   image?: string;
+  detail?: string;
 }
 
 export interface PlanDraft {
@@ -35,6 +36,8 @@ export interface PlanStep {
 
 export interface Task extends PlanDraft {
   id: number;
+  blocked?: boolean;
+  block_reason?: string;
   kind: TargetKind;
   action: PlanAction;
   target: string;
@@ -98,10 +101,14 @@ export interface TaskRequest {
 }
 
 export const weekdays = ["一", "二", "三", "四", "五", "六", "日"];
-export const kindNames: Record<TargetKind, string> = { app: "飞牛应用", container: "Docker 容器" };
+export const kindNames: Record<TargetKind, string> = { app: "飞牛应用", container: "Docker 容器", ikuai: "爱快端口映射" };
+export const targetKinds = (["app", "container", "ikuai"] as const).map((value) => ({ value, label: kindNames[value] }));
 export const actionNames: Record<PlanAction, string> = {
   start: "启动", stop: "停止", pull: "拉取镜像", rebuild: "重建容器", update: "有更新时重建"
 };
+export function operationName({ kind, action }: Pick<PlanStep, "kind" | "action">): string {
+  return kind === "ikuai" ? (action === "start" ? "启用" : "停用") : actionNames[action];
+}
 export const stateColors: Partial<Record<RunState, string>> = {
   queued: "blue", running: "processing", success: "success", failure: "error", unknown: "warning"
 };
@@ -154,8 +161,8 @@ export function scheduleSummary(task: Task): [string, string] {
   return [clocks, label];
 }
 
-export function runStatus(run: Pick<Run, "action" | "state"> & { results?: StepResult[] }): string {
-  const action = run.action === "update" ? "检查镜像更新" : actionNames[run.action];
+export function runStatus(run: Pick<Run, "kind" | "action" | "state"> & { results?: StepResult[] }): string {
+  const action = run.action === "update" ? "检查镜像更新" : operationName(run);
   const group = (run.results?.length ?? 0) > 1;
   switch (run.state) {
     case "success": return group ? "执行完成" : run.action === "update" ? "镜像检查完成" : "已" + action;

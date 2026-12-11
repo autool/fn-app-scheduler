@@ -1,7 +1,6 @@
 import datetime as dt
 import base64
 import importlib.util
-import io
 import json
 import os
 import tempfile
@@ -32,10 +31,10 @@ class PowerPlanTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.server = load("powerplan", "app/server.py")
-        self.broker = load("broker", "cmd/broker.py")
+        self.local_apps = load("fnos_apps_fixture", "app/fnos_apps.py")
         self.db = Path(self.tmp.name) / "data.sqlite3"
         self.plan = self.server.Plan(self.db)
-        self.data = dict(name="关闭备份", kind="container", target="backup", action="stop",
+        self.data = dict(name="关闭备份", kind="app", target="backup", action="stop",
                          time="23:05", days=[0, 2], enabled=True)
 
     def test_background_without_session_and_deduplication_after_restart(self):
@@ -48,13 +47,59 @@ class PowerPlanTest(unittest.TestCase):
         resumed = self.server.Plan(self.db)
         resumed.tick(when)
         self.assertFalse(resumed.run_one(lambda *args: (False, "unexpected")))
-        self.assertEqual(seen, [("container", "stop", "backup")])
+        self.assertEqual(seen, [("app", "stop", "backup")])
         self.assertEqual(resumed.snapshot()["runs"][0]["state"], "success")
+
+    def test_ikuai_schedules_an_existing_rule_and_verifies_its_state(self):
+        from ikuai import Ikuai
+
+        rule = {"id": 12, "tagname": "NAS", "lan_addr": "192.168.1.20", "lan_port": "5000",
+                "wan_port": "8500", "interface": "wan1", "protocol": "tcp", "enabled": "yes"}
+
+        def request(client, method, path, body=None):
+            if method == "PATCH":
+                self.assertEqual(path.rsplit("/", 1)[-1], "12")
+                self.assertEqual(body, {"enabled": "no"})
+                rule.update(body)
+            return rule.copy() if path.endswith("/12") else [rule.copy()]
+
+        with patch.object(Ikuai, "request", request):
+            self.plan.configure_ikuai({"url": "https://192.168.1.1", "token": "fixture-token"})
+            target, = self.plan.ikuai_targets()
+            self.assertEqual(target["label"], "NAS")
+            plan = self.server.Plan(self.db)
+            self.assertNotIn("fixture-token", json.dumps(plan.ikuai_status()))
+            plan.save(self.data | {"kind": "ikuai", "target": target["id"]}, "1000")
+            plan.tick(dt.datetime(2026, 11, 30, 23, 5).astimezone())
+            self.assertTrue(plan.run_one(plan.execute_step))
+            self.assertEqual(rule["enabled"], "no")
+            self.assertEqual(plan.snapshot()["runs"][0]["state"], "success")
+            rule["lan_port"] = "5001"
+            ok, message, _ = plan.execute_step("ikuai", "start", target["id"])
+            self.assertFalse(ok)
+            self.assertIn("已变化", message)
+            self.assertEqual(rule["enabled"], "no")
+
+    def test_ikuai_rejects_external_urls_and_checks_a_toggle_was_applied(self):
+        from ikuai import Ikuai, endpoint
+
+        for url in ("http://8.8.8.8", "http://127.0.0.1", "http://user@192.168.1.1",
+                    "ftp://192.168.1.1", "http://192.168.1.1/api", "http://192.168.1.1?token=x"):
+            with self.subTest(url=url), self.assertRaises(ValueError):
+                endpoint(url)
+        self.assertEqual(endpoint("192.168.1.1:8080"), "http://192.168.1.1:8080")
+        self.assertEqual(endpoint("http://[fd00::1]:80"), "http://[fd00::1]")
+        router = Ikuai("http://192.168.1.1", "fixture-key")
+        rule = {"id": 12, "tagname": "NAS", "lan_addr": "192.168.1.20", "enabled": "yes"}
+        with patch.object(Ikuai, "request", side_effect=[rule, None, rule]) as remote:
+            with self.assertRaisesRegex(ValueError, "未确认"):
+                router.set_rule(router.target(rule)["id"], False)
+            self.assertEqual([call.args[0] for call in remote.call_args_list], ["GET", "PATCH", "GET"])
 
     def test_execution_details_store_step_timing_exit_code_and_skip_reason(self):
         workflow = {"name": "两步", "enabled": True, "triggers": [], "steps": [
-            {"kind": "container", "target": "backup", "action": "stop"},
-            {"kind": "container", "target": "backup", "action": "start"},
+            {"kind": "app", "target": "backup", "action": "stop"},
+            {"kind": "app", "target": "backup", "action": "start"},
         ]}
         task_id = self.plan.save(workflow, "1000")
         self.plan.manual(task_id, "1000")
@@ -114,7 +159,7 @@ class PowerPlanTest(unittest.TestCase):
         self.assertEqual([row["conflicts"] for row in page["events"]], [["backup"], ["backup"]])
 
     def test_boot_reconciles_daily_window_once_per_machine_boot(self):
-        steps = [{"kind": "container", "target": "backup", "action": action, "trigger_ids": [key]}
+        steps = [{"kind": "app", "target": "backup", "action": action, "trigger_ids": [key]}
                  for action, key in (("start", "noon"), ("stop", "night"))]
         data = {"name": "备份", "enabled": True, "resume_on_boot": True, "steps": steps,
                 "triggers": [{"id": "daily", "type": "weekly", "days": list(range(7)),
@@ -124,14 +169,14 @@ class PowerPlanTest(unittest.TestCase):
         self.plan.recover_on_boot("fixture-boot", when)
         seen = []
         self.assertTrue(self.plan.run_one(lambda *args: (seen.append(args) or True, "OK")))
-        self.assertEqual(seen, [("container", "stop", "backup")])
+        self.assertEqual(seen, [("app", "stop", "backup")])
         resumed = self.server.Plan(self.db)
         resumed.recover_on_boot("fixture-boot", when)
         self.assertFalse(resumed.run_one(lambda *args: (False, "duplicate")))
 
     def test_interval_preview_pages_without_repeating_time(self):
         self.plan.save({"name": "检查", "enabled": True, "triggers": [{"id": "i", "type": "interval", "minutes": 1}],
-                        "steps": [{"kind": "container", "target": "demo", "action": "start"}]}, "1000")
+                        "steps": [{"kind": "app", "target": "demo", "action": "start"}]}, "1000")
         now = dt.datetime(2026, 11, 30, 12).astimezone()
         first = self.plan.preview(now, None)
         self.assertEqual(len(first["events"]), 200)
@@ -143,14 +188,14 @@ class PowerPlanTest(unittest.TestCase):
         from plan_backup import inspect_backup
         raw = {"format": "fn-app-scheduler", "version": 1, "plans": [{
             "name": "备用任务", "enabled": True, "triggers": [],
-            "steps": [{"kind": "container", "target": "old", "action": "stop"}],
+            "steps": [{"kind": "app", "target": "old", "action": "stop"}],
         }]}
 
         def installed(kind):
             return {"ok": True, "items": [{"id": "new", "label": "新目标"}]}
 
         _, preview = inspect_backup(raw, installed)
-        self.assertEqual(preview["missing"], [{"kind": "container", "target": "old"}])
+        self.assertEqual(preview["missing"], [{"kind": "app", "target": "old"}])
         raw["plans"][0]["steps"][0]["target"] = "new"
         plans, preview = inspect_backup(raw, installed)
         self.assertEqual(preview["missing"], [])
@@ -246,14 +291,14 @@ class PowerPlanTest(unittest.TestCase):
         headers["X-Trim-Isadmin"] = "true"
         self.assertIsNone(self.server.administrator(headers))
 
-    def test_broker_allows_only_actions_and_safe_targets(self):
+    def test_native_app_cli_allows_only_actions_and_safe_targets(self):
         valid = dict(kind="app", action="stop", target="media-center")
-        self.assertEqual(self.broker.command(valid), ["appcenter-cli", "stop", "media-center"])
+        self.assertEqual(self.local_apps.command(valid), ["appcenter-cli", "stop", "media-center"])
         for request in [valid | {"target": "--help"}, valid | {"target": "a;id"},
                         valid | {"target": "fn-app-scheduler"}, valid | {"target": "python312"},
-                        valid | {"action": "uninstall"}, valid | {"kind": "other"}]:
+                        valid | {"action": "uninstall"}, valid | {"kind": "container"}]:
             with self.assertRaises(ValueError):
-                self.broker.command(request)
+                self.local_apps.command(request)
 
     def test_installed_apps_come_from_registration_manifests(self):
         root = Path(self.tmp.name) / "apps"
@@ -270,7 +315,7 @@ class PowerPlanTest(unittest.TestCase):
             directory.mkdir()
             (directory / "manifest").write_text(manifest, encoding="utf-8")
         (root / "stray").mkdir()
-        self.assertEqual(self.broker.installed_apps(root), [
+        self.assertEqual(self.local_apps.installed_apps(root), [
             {"id": "immich", "label": "Immich"},
             {"id": "trim.media", "label": "飞牛影视"},
         ])
@@ -292,7 +337,7 @@ class PowerPlanTest(unittest.TestCase):
                 translations = app_dir / folders
                 translations.mkdir(parents=True)
                 (translations / locale).write_text(content, encoding="utf-8-sig")
-        names = {app["id"]: app["label"] for app in self.broker.installed_apps(root)}
+        names = {app["id"]: app["label"] for app in self.local_apps.installed_apps(root)}
         self.assertEqual(names, {"trim.media": "本机影视", "fygo-browser": "Chrome 浏览器",
                                  "trim.music": "飞牛音乐", "trim.preview": "文件预览",
                                  "third-party": "Example App", "missing": "missing"})
@@ -331,8 +376,8 @@ class PowerPlanTest(unittest.TestCase):
 
     def test_application_error_text_takes_precedence_over_exit_zero(self):
         result = subprocess.CompletedProcess([], 0, "\\ stopping.\r[Error]Application [backup] is not installed", "")
-        with patch.object(self.broker.subprocess, "run", return_value=result):
-            response = self.broker.execute(dict(kind="app", target="backup", action="stop"))
+        with patch.object(self.local_apps.subprocess, "run", return_value=result):
+            response = self.local_apps.execute(dict(kind="app", target="backup", action="stop"))
         self.assertFalse(response["ok"])
         self.assertIn("is not installed", response["message"])
 
@@ -345,17 +390,17 @@ class PowerPlanTest(unittest.TestCase):
         large = b"\xff\xd8\xffsample"
         (package / "ICON.PNG").write_bytes(small)
         (package / "ICON_256.PNG").write_bytes(large)
-        with patch.object(self.broker, "APP_ROOT", root):
-            self.assertTrue(self.broker.installed_apps(root)[0]["icon"])
+        with patch.object(self.local_apps, "APP_ROOT", root):
+            self.assertTrue(self.local_apps.installed_apps(root)[0]["icon"])
             request = {"kind": "app", "action": "icon", "target": "trim.media"}
-            reply = self.broker.execute(request)
+            reply = self.local_apps.execute(request)
             self.assertEqual(reply["type"], "image/png")
             self.assertEqual(base64.b64decode(reply["data"]), small)
             (package / "ICON.PNG").write_bytes(b"<svg></svg>")
-            reply = self.broker.execute(request)
+            reply = self.local_apps.execute(request)
             self.assertEqual(reply["type"], "image/jpeg")
             self.assertEqual(base64.b64decode(reply["data"]), large)
-            self.assertFalse(self.broker.execute(request | {"target": "../trim.media"})["ok"])
+            self.assertFalse(self.local_apps.execute(request | {"target": "../trim.media"})["ok"])
 
     def test_large_ikuai_desktop_icon_remains_available(self):
         root = Path(self.tmp.name) / "apps"
@@ -368,17 +413,11 @@ class PowerPlanTest(unittest.TestCase):
         )
         original = b"\x89PNG\r\n\x1a\n" + bytes(1_260_356 - 8)
         (images / "icon_64.png").write_bytes(original)
-        self.assertTrue(self.broker.installed_apps(root)[0].get("icon"))
-        self.assertEqual(self.broker.read_app_icon(root, "ikuai"), ("image/png", original))
-        with patch.object(self.broker, "APP_ROOT", root):
-            reply = self.broker.execute({"kind": "app", "action": "icon", "target": "ikuai"})
-        unix = getattr(self.server.socket, "AF_UNIX", 1)
-        with patch.object(self.server.socket, "AF_UNIX", unix, create=True), \
-                patch.object(self.server.socket, "socket") as connection:
-            client = connection.return_value.__enter__.return_value
-            client.makefile.return_value = io.BytesIO(json.dumps(reply).encode() + b"\n")
-            icon = self.server.request_broker("/tmp/executor.sock", "app", "icon", "ikuai")
-        self.assertEqual(base64.b64decode(icon["data"]), original)
+        self.assertTrue(self.local_apps.installed_apps(root)[0].get("icon"))
+        self.assertEqual(self.local_apps.read_app_icon(root, "ikuai"), ("image/png", original))
+        with patch.object(self.local_apps, "APP_ROOT", root):
+            reply = self.local_apps.execute({"kind": "app", "action": "icon", "target": "ikuai"})
+        self.assertEqual(base64.b64decode(reply["data"]), original)
 
     def test_desktop_icon_uses_primary_entry_and_safe_local_paths(self):
         root = Path(self.tmp.name) / "apps"
@@ -397,20 +436,14 @@ class PowerPlanTest(unittest.TestCase):
             "trim.media.Main": {"icon": "main_{0}.png"},
         }
         (ui / "config").write_text(json.dumps({".url": entries}), encoding="utf-8")
-        self.assertTrue(self.broker.installed_apps(root)[0]["icon"])
-        self.assertEqual(self.broker.read_app_icon(root, "trim.media"), ("image/png", png))
+        self.assertTrue(self.local_apps.installed_apps(root)[0]["icon"])
+        self.assertEqual(self.local_apps.read_app_icon(root, "trim.media"), ("image/png", png))
 
         (package / "target" / "outside.png").write_bytes(png)
         entries = {"trim.media.Main": {"icon": "../outside.png"}}
         (ui / "config").write_text(json.dumps({".url": entries}), encoding="utf-8")
-        self.assertNotIn("icon", self.broker.installed_apps(root)[0])
-        self.assertIsNone(self.broker.read_app_icon(root, "trim.media"))
-
-    def test_docker_target_includes_image_for_icon_matching(self):
-        line = json.dumps({"Names": "backup", "State": "running", "Image": "lscr.io/linuxserver/qbittorrent:latest"})
-        with patch.object(self.broker.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, line, "")):
-            result = self.broker.execute({"kind": "container", "action": "list"})
-        self.assertEqual(result["items"][0]["image"], "lscr.io/linuxserver/qbittorrent:latest")
+        self.assertNotIn("icon", self.local_apps.installed_apps(root)[0])
+        self.assertIsNone(self.local_apps.read_app_icon(root, "trim.media"))
 
     def test_icon_reads_nested_payload_and_size_in_directory(self):
         root = Path(self.tmp.name) / "apps"
@@ -424,8 +457,8 @@ class PowerPlanTest(unittest.TestCase):
         )
         png = b"\x89PNG\r\n\x1a\nnative"
         actual.write_bytes(png)
-        self.assertTrue(self.broker.installed_apps(root)[0]["icon"])
-        self.assertEqual(self.broker.read_app_icon(root, "code.editor"), ("image/png", png))
+        self.assertTrue(self.local_apps.installed_apps(root)[0]["icon"])
+        self.assertEqual(self.local_apps.read_app_icon(root, "code.editor"), ("image/png", png))
 
     def test_icon_finds_hyphenated_filename_when_desktop_configuration_is_missing(self):
         root = Path(self.tmp.name) / "apps"
@@ -435,7 +468,7 @@ class PowerPlanTest(unittest.TestCase):
         (package / "manifest").write_text("appname=motrix\n", encoding="utf-8")
         data = b"\x89PNG\r\n\x1a\nnative"
         (images / "Icon-64.PNG").write_bytes(data)
-        self.assertEqual(self.broker.read_app_icon(root, "motrix"), ("image/png", data))
+        self.assertEqual(self.local_apps.read_app_icon(root, "motrix"), ("image/png", data))
 
     def test_desktop_entry_icon_precedes_the_app_center_package_icon(self):
         root = Path(self.tmp.name) / "apps"
@@ -450,9 +483,9 @@ class PowerPlanTest(unittest.TestCase):
         desktop_icon = b"\x89PNG\r\n\x1a\ndesktop"
         (package / "ICON.PNG").write_bytes(package_icon)
         (ui / "images/icon_64.png").write_bytes(desktop_icon)
-        self.assertEqual(self.broker.read_app_icon(root, "trim.text-editor"), ("image/png", desktop_icon))
+        self.assertEqual(self.local_apps.read_app_icon(root, "trim.text-editor"), ("image/png", desktop_icon))
         (ui / "images/icon_64.png").unlink()
-        self.assertEqual(self.broker.read_app_icon(root, "trim.text-editor"), ("image/png", package_icon))
+        self.assertEqual(self.local_apps.read_app_icon(root, "trim.text-editor"), ("image/png", package_icon))
 
     def test_icon_can_use_the_fnos_apps_own_static_favicon(self):
         root = Path(self.tmp.name) / "apps"
@@ -462,7 +495,7 @@ class PowerPlanTest(unittest.TestCase):
         (package / "manifest").write_text("appname=trim.media\n", encoding="utf-8")
         icon = b"\x89PNG\r\n\x1a\napplication favicon"
         (assets / "favicon.png").write_bytes(icon)
-        self.assertEqual(self.broker.read_app_icon(root, "trim.media"), ("image/png", icon))
+        self.assertEqual(self.local_apps.read_app_icon(root, "trim.media"), ("image/png", icon))
 
     def test_system_package_svg_can_be_read_from_its_app_center_payload(self):
         root = Path(self.tmp.name) / "apps"
@@ -474,9 +507,9 @@ class PowerPlanTest(unittest.TestCase):
         (ui / "images").mkdir(parents=True)
         icon = b'<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64"/></svg>'
         (ui / "images" / "icon.svg").write_bytes(icon)
-        with patch.object(self.broker, "SYSTEM_APP_CENTER", system_center, create=True):
-            self.assertTrue(self.broker.installed_apps(root)[0]["icon"])
-            self.assertEqual(self.broker.read_app_icon(root, "trim.photos"), ("image/svg+xml", icon))
+        with patch.object(self.local_apps, "SYSTEM_APP_CENTER", system_center, create=True):
+            self.assertTrue(self.local_apps.installed_apps(root)[0]["icon"])
+            self.assertEqual(self.local_apps.read_app_icon(root, "trim.photos"), ("image/svg+xml", icon))
 
     def test_gateway_profile_uses_the_request_username(self):
         headers = Message()
@@ -498,9 +531,9 @@ class PowerPlanTest(unittest.TestCase):
         cache.mkdir(parents=True)
         data = b"\x89PNG\r\n\x1a\napp metadata"
         (cache / "64.png").write_bytes(data)
-        with patch.object(self.broker, "SYSTEM_APP_CENTER", system_center):
-            self.assertTrue(self.broker.installed_apps(registration.parent)[0]["icon"])
-            self.assertEqual(self.broker.read_app_icon(registration.parent, "trim.security"), ("image/png", data))
+        with patch.object(self.local_apps, "SYSTEM_APP_CENTER", system_center):
+            self.assertTrue(self.local_apps.installed_apps(registration.parent)[0]["icon"])
+            self.assertEqual(self.local_apps.read_app_icon(registration.parent, "trim.security"), ("image/png", data))
 
     def test_app_icon_exposes_a_second_distinct_original_without_losing_the_first(self):
         root = Path(self.tmp.name) / "apps"
@@ -513,8 +546,8 @@ class PowerPlanTest(unittest.TestCase):
         (package / "ICON.PNG").write_bytes(first)
         (package / "ICON_256.PNG").write_bytes(first)
         (images / "icon_64.png").write_bytes(second)
-        self.assertEqual(self.broker.read_app_icon(root, "trim.media"), ("image/png", first))
-        self.assertEqual(self.broker.read_app_icon(root, "trim.media", alternate=True), ("image/png", second))
+        self.assertEqual(self.local_apps.read_app_icon(root, "trim.media"), ("image/png", first))
+        self.assertEqual(self.local_apps.read_app_icon(root, "trim.media", alternate=True), ("image/png", second))
 
     def test_docker_online_lookup_only_downloads_public_catalogue_matches_and_caches(self):
         calls = []
@@ -552,19 +585,19 @@ class PowerPlanTest(unittest.TestCase):
             ],
             "steps": [
                 {"kind": "app", "target": "trim.media", "action": "start", "trigger_ids": ["day"]},
-                {"kind": "container", "target": "media", "action": "stop", "trigger_ids": ["night"]},
-                {"kind": "container", "target": "media", "action": "pull", "trigger_ids": ["night"]},
-                {"kind": "container", "target": "media", "action": "rebuild", "trigger_ids": ["night"]},
+                {"kind": "app", "target": "media", "action": "stop", "trigger_ids": ["night"]},
+                {"kind": "app", "target": "photos", "action": "stop", "trigger_ids": ["night"]},
+                {"kind": "app", "target": "media", "action": "start", "trigger_ids": ["night"]},
             ],
         }, "1000")
         seen = []
         def execute(kind, action, target):
             seen.append((kind, action, target))
-            return action != "pull", action
+            return target != "photos", action
         for hour in (8, 9, 23, 23):
             self.plan.tick(dt.datetime(2026, 12, 7, hour).astimezone())
             self.plan.run_one(execute)
-        self.assertEqual([command[1] for command in seen], ["start", "start", "stop", "pull"])
+        self.assertEqual([command[1] for command in seen], ["start", "start", "stop", "stop"])
         states = [step["state"] for step in self.plan.snapshot()["runs"][0]["results"]]
         self.assertEqual(states, ["success", "failure", "skipped"])
 
@@ -625,10 +658,10 @@ class PowerPlanTest(unittest.TestCase):
         self.assertEqual(task["triggers"][0]["times"], [self.data["time"]])
         self.assertEqual(task["triggers"][0]["days"], self.data["days"])
         self.assertEqual(task["steps"], [{
-            "kind": "container", "target": "backup", "action": "stop", "trigger_ids": [],
+            "kind": "app", "target": "backup", "action": "stop", "trigger_ids": [],
         }])
         plan.manual(task_id, "1000")
-        self.assertTrue(plan.run_one(lambda *args: (args == ("container", "stop", "backup"), "")))
+        self.assertTrue(plan.run_one(lambda *args: (args == ("app", "stop", "backup"), "")))
         self.assertEqual(plan.snapshot()["runs"][0]["state"], "success")
 
     def test_disabled_steps_keep_their_schedule_but_do_not_run_until_reenabled(self):
@@ -672,97 +705,6 @@ class PowerPlanTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "没有已启用"):
             plan.manual(task_id, "1000")
 
-    def test_container_pull_uses_image_from_inspect(self):
-        inspect = {"Config": {"Image": "example.test/my/image:stable"}, "Id": "a" * 64, "State": {"Running": False}}
-        responses = [
-            subprocess.CompletedProcess([], 0, json.dumps(inspect), ""),
-            subprocess.CompletedProcess([], 0, "Downloaded newer image", ""),
-        ]
-        with patch.object(self.broker.subprocess, "run", side_effect=responses) as run:
-            reply = self.broker.execute({"kind": "container", "action": "pull", "target": "backup"})
-        self.assertTrue(reply["ok"])
-        self.assertEqual(run.call_args.args[0][-4:], ["image", "pull", "--", "example.test/my/image:stable"])
-
-    def test_container_update_keeps_running_container_when_image_matches(self):
-        image = "sha256:" + "a" * 64
-        container = {"Config": {"Image": "example.test/app:stable"}, "Image": image,
-                     "Id": "original", "State": {"Running": True}}
-        responses = [subprocess.CompletedProcess([], 0, json.dumps(container), ""),
-                     subprocess.CompletedProcess([], 0, "fetched", ""),
-                     subprocess.CompletedProcess([], 0, image, ""),
-                     subprocess.CompletedProcess([], 0, json.dumps(container), "")]
-        with patch.object(self.broker.subprocess, "run", side_effect=responses) as run:
-            reply = self.broker.execute({"kind": "container", "action": "update", "target": "test-app"})
-        self.assertTrue(reply["ok"])
-        self.assertIn("无需重建", reply["message"])
-        self.assertEqual(run.call_count, 4)
-
-    def test_container_update_verifies_the_recreated_service_uses_pulled_image(self):
-        path = Path(self.tmp.name) / "compose.yaml"
-        path.touch()
-        project = "test"
-        service = "app"
-        target = "test-app-1"
-        ref = "example.test/app:stable"
-        old = "sha256:" + "a" * 64
-        new = "sha256:" + "b" * 64
-        prefix = "com.docker.compose."
-        labels = {prefix + "project": project, prefix + "service": service,
-                  prefix + "project.working_dir": str(path.parent), prefix + "project.config_files": str(path)}
-        compose = {"services": {service: {"image": ref}}}
-        for running in (False, True):
-            with self.subTest(running=running):
-                container = {"Config": {"Image": ref, "Labels": labels}, "Image": old,
-                             "Id": "original", "State": {"Running": running}}
-                values = [json.dumps(container), "pulled", new, json.dumps(container), "original",
-                          json.dumps(compose), new, "recreated",
-                          json.dumps(container | {"Id": "recreated", "Image": new})]
-                responses = [subprocess.CompletedProcess([], 0, value, "") for value in values]
-                with patch.object(self.broker.subprocess, "run", side_effect=responses) as run:
-                    reply = self.broker.execute({"kind": "container", "action": "update", "target": target})
-                self.assertTrue(reply["ok"])
-                self.assertIn("容器实际使用：" + new, reply["message"])
-                args = next(call.args[0] for call in run.call_args_list if "--force-recreate" in call.args[0])
-                self.assertIn("--force-recreate", args)
-                self.assertIn("--no-deps", args)
-                self.assertEqual("--no-start" in args, not running)
-                self.assertEqual(args[-1], service)
-
-        def attempt(current, tag, rebuilt=None):
-            values = ["pulled", new, json.dumps(current), current["Id"], json.dumps(compose), tag]
-            if rebuilt:
-                values.extend(["recreated", json.dumps(rebuilt)])
-            return values
-
-        still_old = container | {"Id": "recreated-with-old-image"}
-        with_new = still_old | {"Id": "recreated-with-new-image", "Image": new}
-        values = [json.dumps(container), *attempt(container, old), *attempt(container, new, still_old),
-                  *attempt(still_old, new, with_new)]
-        responses = [subprocess.CompletedProcess([], 0, value, "") for value in values]
-        with patch.object(self.broker.subprocess, "run", side_effect=responses):
-            reply = self.broker.execute({"kind": "container", "action": "update", "target": target})
-        self.assertTrue(reply["ok"])
-        self.assertIn("自动重试 2 次", reply["message"])
-        self.assertIn("容器实际使用：" + new, reply["message"])
-
-        values = [json.dumps(container), *attempt(container, old) * 3]
-        responses = [subprocess.CompletedProcess([], 0, value, "") for value in values]
-        with patch.object(self.broker.subprocess, "run", side_effect=responses) as run:
-            reply = self.broker.execute({"kind": "container", "action": "update", "target": target})
-        self.assertFalse(reply["ok"])
-        self.assertIn("自动重试后仍未换成新镜像", reply["message"])
-        self.assertFalse(any("--force-recreate" in call.args[0] for call in run.call_args_list))
-
-    def test_failed_pull_does_not_stop_or_recreate_the_container(self):
-        image = "sha256:" + "a" * 64
-        container = {"Config": {"Image": "example.test/app:stable"}, "Image": image, "Id": "original"}
-        responses = [subprocess.CompletedProcess([], 0, json.dumps(container), ""),
-                     subprocess.CompletedProcess([], 1, "", "registry unavailable")]
-        with patch.object(self.broker.subprocess, "run", side_effect=responses) as run:
-            reply = self.broker.execute({"kind": "container", "action": "update", "target": "test-app"})
-        self.assertFalse(reply["ok"])
-        self.assertEqual(run.call_count, 2)
-
     def test_upgrade_ignores_legacy_notification_settings_and_records_failures(self):
         task_id = self.plan.save(self.data, "1000")
         with self.plan.connection() as db:
@@ -783,8 +725,165 @@ class PowerPlanTest(unittest.TestCase):
         unrelated = Path(self.tmp.name) / "private.png"
         unrelated.write_bytes(b"\x89PNG\r\n\x1a\nsample")
         (package / "ICON.PNG").symlink_to(unrelated)
-        with patch.object(self.broker, "APP_ROOT", root):
-            self.assertFalse(self.broker.execute({"kind": "app", "action": "icon", "target": "trim.media"})["ok"])
+        with patch.object(self.local_apps, "APP_ROOT", root):
+            self.assertFalse(self.local_apps.execute({"kind": "app", "action": "icon", "target": "trim.media"})["ok"])
+
+    def test_legacy_docker_plan_is_paused_until_its_docker_step_is_disabled(self):
+        when = dt.datetime(2026, 11, 30, 23, 5).astimezone()
+        details = {
+            "name": "旧容器计划", "enabled": True,
+            "triggers": [{"id": "daily", "type": "weekly", "days": [0, 1, 2, 3, 4, 5, 6], "times": ["23:05"]}],
+            "steps": [
+                {"kind": "app", "action": "stop", "target": "trim.media"},
+                {"kind": "container", "action": "update", "target": "backup"},
+            ],
+        }
+        task_id = self.plan.save(details, "1000")
+        task = self.plan.snapshot()["tasks"][0]
+        self.assertTrue(task.get("blocked"))
+        self.assertIsNone(task["next_run"])
+        self.assertEqual(self.plan.preview(when - dt.timedelta(minutes=1), None)["events"], [])
+        self.plan.tick(when)
+        self.assertEqual(self.plan.snapshot()["runs"], [])
+        with self.assertRaisesRegex(ValueError, "Docker"):
+            self.plan.manual(task_id, "1000")
+        details["steps"][1]["enabled"] = False
+        self.plan.save(details, "1000", task_id)
+        self.plan.tick(when)
+        calls = []
+        self.plan.run_one(lambda *args: (calls.append(args) or True, "OK"))
+        self.assertEqual(calls, [("app", "stop", "trim.media")])
+
+
+    def test_authorized_docker_resumes_existing_plan_and_resolves_current_id(self):
+        from fnos_docker import Docker
+
+        task_id = self.plan.save(self.data | {"kind": "container"}, "1000")
+        self.assertTrue(self.plan.snapshot()["tasks"][0]["blocked"])
+        calls = []
+        state = "running"
+
+        def cli(_, *parts, **options):
+            nonlocal state
+            calls.append(parts)
+            if parts[:2] == ("login", "--authorize-only"):
+                return {"authorization_pending": True, "authorization_url": "https://192.168.1.10:5667/signin"}
+            if parts[0] == "login":
+                return {"token_persisted": True, "refresh_token_persisted": True}
+            if parts == ("app", "list"):
+                raise ValueError("需要应用中心授权")
+            if parts == ("docker", "container", "ls", "--all"):
+                return {"items": [{"id": "a" * 64, "name": "backup", "state": state, "image": "redis:7"}]}
+            if parts == ("docker", "container", "inspect", "a" * 64):
+                return {"State": {"Status": state, "Running": state == "running"}}
+            if parts == ("docker", "container", "stop", "a" * 64, "--yes"):
+                state = "exited"
+                return {"result": "succ"}
+            self.fail(parts)
+
+        with patch.object(Docker, "run", cli), patch.object(self.server, "local_address", return_value=("192.168.1.10", 5667)):
+            self.plan.configure_docker("begin", {"url": "https://192.168.1.10:5667"}, owner="1000")
+            with self.assertRaisesRegex(ValueError, "重新生成"):
+                self.plan.configure_docker("confirm", {"code": "fixture-code"}, owner="1001")
+            self.plan.configure_docker("confirm", {"code": "fixture-code"}, owner="1000")
+            plan = self.server.Plan(self.db)
+            self.assertFalse(plan.snapshot()["tasks"][0]["blocked"])
+            when = dt.datetime(2026, 11, 30, 23, 5).astimezone()
+            plan.tick(when)
+            self.assertTrue(plan.run_one(plan.execute_step))
+            self.assertEqual(plan.snapshot()["runs"][0]["state"], "success")
+            self.assertEqual(plan.snapshot()["tasks"][0]["id"], task_id)
+        self.assertIn(("docker", "container", "stop", "a" * 64, "--yes"), calls)
+
+
+    def test_appcenter_rpc_denial_uses_authorized_fn_os_cli(self):
+        denied = {"ok": False, "message": "unix /run/trim_app_cgi/rpcbroker: connect: permission denied", "exit_code": 2}
+        with patch.object(self.server, "execute_app", return_value=denied), \
+                patch.object(self.plan, "docker_connection", return_value={
+                    "url": "https://192.168.1.10:5667", "tls_insecure": True}), \
+                patch.object(self.plan.docker, "run", return_value=None) as cli:
+            self.assertTrue(self.plan.execute_step("app", "stop", "qbittorrent")[0])
+            cli.assert_called_once_with("app", "stop", "qbittorrent", "--yes",
+                                        address="https://192.168.1.10:5667", tls_insecure=True,
+                                        timeout=180, json_output=False)
+
+    def test_ikuai_https_certificate_option_survives_restart_and_reuses_key(self):
+        from ikuai import Ikuai
+        with patch.object(Ikuai, "rules_page", return_value=([], 0)):
+            self.plan.configure_ikuai({"url": "https://192.168.1.1", "token": "fixture-token"})
+            self.plan.configure_ikuai({"url": "https://192.168.1.1", "tls_insecure": True})
+        saved = self.server.Plan(self.db)
+        self.assertTrue(saved.ikuai_status()["tls_insecure"])
+        self.assertEqual(saved.ikuai.token, "fixture-token")
+        self.assertNotIn("fixture-token", str(saved.ikuai_status()))
+
+    def test_moviepilot_stop_reads_state_after_plain_text_command_output(self):
+        from fnos_docker import Docker
+        docker = Docker(Path(self.tmp.name) / "cli")
+        container_id = "a" * 64
+        row = {"id": container_id, "name": "moviepilot", "state": "running"}
+        def run(args, **_):
+            if args[-4:] == ["docker", "container", "ls", "--all"]:
+                return subprocess.CompletedProcess(args, 0, json.dumps({"data": [row]}), "")
+            if args[-4:] == ["docker", "container", "inspect", container_id]:
+                return subprocess.CompletedProcess(args, 0, json.dumps({"State": {"Status": row["state"]}}), "")
+            self.assertEqual(args[-5:], ["docker", "container", "stop", container_id, "--yes"])
+            row["state"] = "exited"
+            return subprocess.CompletedProcess(args, 0, "container stopped\n", "")
+        from fnos_docker import Path as CliPath
+        with patch.object(CliPath, "is_file", return_value=True), patch("fnos_docker.local_address",
+                return_value=("192.168.1.10", 5667)), patch("fnos_docker.subprocess.run", side_effect=run):
+            result = docker.execute("https://192.168.1.10:5667", True, "stop", "moviepilot")
+        self.assertIn("已读回确认", result)
+
+    def test_docker_stop_waits_for_slow_container_even_if_list_stays_stale(self):
+        from fnos_docker import Docker
+
+        docker = Docker(Path(self.tmp.name) / "cli")
+        container_id = "b" * 64
+        address = "https://192.168.1.10:5667"
+        elapsed = 0
+        stopped_at = None
+        submitted = 0
+
+        def sleep(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+
+        def cli(*parts, **kwargs):
+            nonlocal stopped_at, submitted
+            if parts == ("docker", "container", "ls", "--all"):
+                return {"data": [{"id": container_id, "name": "ops-platform-kafka", "state": "running"}]}
+            if parts == ("docker", "container", "inspect", container_id):
+                running = stopped_at is None or elapsed < stopped_at
+                return {"data": {"rsp": {"State": {"Running": running, "Status": "running" if running else "exited"}}}}
+            self.assertEqual(parts, ("docker", "container", "stop", container_id, "--yes"))
+            submitted += 1
+            stopped_at = elapsed + 12
+
+        with patch.object(docker, "run", side_effect=cli), patch("fnos_docker.time.monotonic", side_effect=lambda: elapsed), \
+                patch("fnos_docker.time.sleep", side_effect=sleep):
+            message = docker.execute(address, False, "stop", "ops-platform-kafka")
+        self.assertIn("已停止", message)
+        self.assertEqual(submitted, 1)
+        self.assertGreaterEqual(elapsed, 12)
+
+    def test_docker_stop_reports_current_state_when_container_does_not_exit(self):
+        from fnos_docker import Docker
+
+        docker = Docker(Path(self.tmp.name) / "cli")
+        elapsed = 0
+
+        def sleep(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+
+        with patch.object(docker, "inspect_container", return_value={"State": {"Running": True}}), \
+                patch("fnos_docker.time.monotonic", side_effect=lambda: elapsed), \
+                patch("fnos_docker.time.sleep", side_effect=sleep):
+            with self.assertRaisesRegex(ValueError, "60 秒内未确认.*运行中"):
+                docker.confirm_state("b" * 64, {}, {"exited"}, "running")
+        self.assertEqual(elapsed, 60)
 
 
 if __name__ == "__main__":

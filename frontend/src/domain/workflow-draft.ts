@@ -127,7 +127,7 @@ export function issueWithSchedule(schedule: StepSchedule): string | undefined {
 export function firstDraftIssue(steps: StepDraft[], automatic: boolean): DraftIssue | undefined {
   for (const [index, step] of steps.entries()) {
     const prefix = `第 ${index + 1} 条子任务`;
-    if (!step.target) return { step: step.key, field: "target", message: prefix + "请选择应用或容器" };
+    if (!step.target) return { step: step.key, field: "target", message: prefix + "请选择目标" };
     if (!automatic) continue;
     for (const [scheduleIndex, schedule] of step.schedules.entries()) {
       const message = issueWithSchedule(schedule);
