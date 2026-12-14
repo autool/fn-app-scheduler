@@ -378,6 +378,45 @@ def execute(request):
             return {"ok": False, "message": "应用账号无法读取飞牛的已安装应用清单"}
 
     args = command(request)
+    status = run_command(["appcenter-cli", "status", args[2]])
+    if not status["ok"]:
+        return status
+    try:
+        message = check_app_state(action, status["message"].strip())
+    except ValueError as error:
+        return {"ok": False, "message": str(error)}
+    if message:
+        return {"ok": True, "message": message}
+    return run_command(args)
+
+
+def check_app_state(action, state):
+    """只对明确处于相反状态的应用下发操作。已到位时按成功返回。"""
+    if state not in ("running", "stopped"):
+        raise ValueError("应用状态未知或正在切换，未提交启停操作")
+    if action == "start" and state == "running":
+        return "应用已在运行，未重复启动"
+    if action == "stop" and state == "stopped":
+        return "应用已停止，未重复停止"
+    return None
+
+
+def local_states(ids):
+    """无 OAuth 时读取本机可访问的应用状态，不以管理员身份执行。"""
+    result = []
+    for target in sorted(ids):
+        if not ID.fullmatch(target) or target.lower() in PROTECTED_APPS:
+            continue
+        reply = run_command(["appcenter-cli", "status", target])
+        message = reply["message"].strip()
+        if not reply["ok"] and ("permission denied" in message.casefold() or "无权" in message or "找不到飞牛" in message):
+            raise ValueError("请在设置中授权飞牛应用中心")
+        state = message if reply["ok"] and message in ("running", "stopped", "nostart") else "unknown"
+        result.append({"id": target, "label": target, "state": state})
+    return result
+
+
+def run_command(args):
     try:
         result = subprocess.run(args, cwd="/",
                                 env={"PATH": "/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin",

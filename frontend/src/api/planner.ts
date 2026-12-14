@@ -116,6 +116,10 @@ export function importBackup(backup: PlanBackup) {
   return request<{ count: number }>("plans/import", backup);
 }
 
+export async function getTargetStates(kind: TargetKind): Promise<Target[]> {
+  return (await request<{ items: Target[] }>("target-states/" + kind)).items;
+}
+
 export async function getTargets(kind: TargetKind): Promise<Target[]> {
   const result = await request<{ ok: true; items: Target[] } | { ok: false; message: string }>("targets/" + kind);
   if (!result.ok) throw new Error(result.message);

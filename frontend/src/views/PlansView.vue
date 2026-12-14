@@ -1,11 +1,14 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
-import { SearchOutlined } from "@antdv-next/icons";
+import TargetStates from "../components/TargetStates.vue";
+import { useTargetStates } from "../composables/useTargetStates";
+import { ReloadOutlined, SearchOutlined } from "@antdv-next/icons";
 import PlanActions from "../components/PlanActions.vue";
 import { operationName, kindNames, matchesQuery, planTime, formatTime, savedName,
   scheduleSummary, type Task, type TaskAction, type TimingAction } from "../domain/plan";
 
-const props = defineProps<{ tasks: Task[]; ready: boolean; mobile: boolean; changing: Set<number> }>();
+const props = defineProps<{ tasks: Task[]; active: boolean; latestRun: string; ready: boolean; mobile: boolean; changing: Set<number> }>();
+const { currentTargets, refresh, error, loading } = useTargetStates(props);
 const emit = defineEmits<{
   edit: [task: Task];
   action: [task: Task, action: TaskAction];
@@ -25,7 +28,7 @@ const filters = computed(() => {
   return [
     { value: "all", label: "全部 " + props.tasks.length },
     { value: "enabled", label: "已启用 " + enabled },
-    { value: "paused", label: "未运行 " + (props.tasks.length - enabled) }
+    { value: "paused", label: "未启用 " + (props.tasks.length - enabled) }
   ];
 });
 const filteredTasks = computed(() => props.tasks.filter((task) =>
@@ -40,10 +43,11 @@ watch(() => filteredTasks.value.length, (count) => {
 const taskColumns = [
   { title: "序号", key: "number", width: 57 },
   { title: "任务", key: "name" },
+  { title: "当前状态", key: "current", width: 109 },
   { title: "计划", key: "schedule", width: "var(--plans-rule-width, 114px)" },
   { title: "上次执行", key: "last", width: "var(--plans-time-width, 108px)" },
   { title: "下次执行", key: "next", width: "var(--plans-time-width, 108px)" },
-  { title: "状态", key: "state", width: 66 },
+  { title: "启用计划", key: "state", width: 80 },
   { title: "操作", key: "actions", width: 190 }
 ];
 const pagination = (current: number) => ({ current, pageSize, showSizeChanger: false, hideOnSinglePage: true });
@@ -62,12 +66,18 @@ const timing = (task: Task) => [
   <a-card class="table-card plans-table" variant="borderless" :styles="{ body: { padding: 0 } }">
     <div class="table-tools">
       <a-segmented :value="filter" @change="setFilter" :options="filters" aria-label="状态" />
-      <a-input v-model:value="search" allow-clear class="task-search" aria-label="搜索任务" placeholder="搜索任务或目标">
-        <template #prefix><SearchOutlined /></template>
-      </a-input>
+      <div class="plan-filter-tools">
+        <a-button :loading="loading" :disabled="!ready || !tasks.length" @click="refresh" title="每 30 秒自动刷新">
+          <template #icon><ReloadOutlined aria-hidden="true" /></template>刷新状态
+        </a-button>
+        <a-input v-model:value="search" allow-clear class="task-search" aria-label="搜索任务" placeholder="搜索任务或目标">
+          <template #prefix><SearchOutlined /></template>
+        </a-input>
+      </div>
     </div>
+    <p class="status-notice" role="status" v-if="error">{{ error }}</p>
     <a-table v-if="!mobile" :columns="taskColumns" :data-source="filteredTasks" :pagination="pagination(planPage)" row-key="id"
-      :scroll="{ x: 780 }" size="middle" @change="(value) => planPage = value.current ?? 1">
+      :scroll="{ x: 920 }" size="middle" @change="(value) => planPage = value.current ?? 1">
       <template #emptyText>
         <a-empty :description="tasks.length ? '没有匹配的任务' : '还没有任务'" />
       </template>
@@ -78,6 +88,7 @@ const timing = (task: Task) => [
           <small class="sub target-id">{{ targetSummary(record) }}</small>
           <small v-if="record.block_reason" class="sub">{{ record.block_reason }}</small>
         </template>
+        <TargetStates v-else-if="column.key === 'current'" :targets="currentTargets(record)" />
         <template v-else-if="column.key === 'schedule'">
           <span class="time">{{ scheduleSummary(record)[0] }}</span>
           <small v-if="scheduleSummary(record)[1]" class="sub">{{ scheduleSummary(record)[1] }}</small>
@@ -109,6 +120,7 @@ const timing = (task: Task) => [
           <a-switch v-else size="small" :checked="record.enabled" :loading="changing.has(record.id)" :disabled="!ready"
             :aria-label="'启用 ' + savedName(record)" @change="(value) => emit('toggle', record, Boolean(value))" />
         </div>
+        <div class="mobile-current"><small>当前状态</small><TargetStates :targets="currentTargets(record)" /></div>
         <p class="tile-target">{{ targetSummary(record) }}</p>
         <p v-if="record.block_reason" class="tile-line">{{ record.block_reason }}</p>
         <p class="tile-line">{{ scheduleSummary(record).filter(Boolean).join(" · ") }}</p>

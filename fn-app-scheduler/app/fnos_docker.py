@@ -11,6 +11,8 @@ import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from fnos_apps import check_app_state
+
 
 ACTIONS = {"start", "stop", "pull"}
 AUTH_REQUIRED = "请在设置中授权本机飞牛 Docker"
@@ -23,6 +25,10 @@ CONTAINER_STATES = {
     "created": "已创建", "running": "运行中", "paused": "已暂停", "restarting": "正在重启",
     "removing": "正在移除", "exited": "已退出", "stopped": "已停止", "dead": "异常退出",
 }
+
+
+class AppStartDependencyError(ValueError):
+    """应用中心在提交启动任务前要求处理依赖。"""
 
 
 def local_address(url):
@@ -103,6 +109,8 @@ class Docker:
         except OSError:
             raise ValueError("无法启动飞牛 fnOS CLI") from None
         except subprocess.TimeoutExpired:
+            if parts[0] == "app":
+                raise ValueError("飞牛应用中心响应超时，请查看应用状态") from None
             raise ValueError("飞牛 Docker 响应超时，请查看容器或镜像状态") from None
         response = None
         malformed_json = False
@@ -119,6 +127,9 @@ class Docker:
                 raise ValueError("飞牛授权失败，请核对地址或重新获取一次性授权码")
             diagnostic = (process.stdout + process.stderr).casefold()
             if parts[0] == "app":
+                if (parts[:2] == ("app", "start") and
+                        "app-center start has dependency app changes that require app center ui" in diagnostic):
+                    raise AppStartDependencyError("飞牛要求先处理应用依赖，请在应用中心检查依赖并启动")
                 if "10500" in diagnostic:
                     raise ValueError("飞牛应用中心拒绝当前状态下的启停操作，请在应用中心检查应用状态")
                 if any(word in diagnostic for word in ("scope", "401", "403", "unauthorized", "session", "authorization", "permission")):
@@ -130,6 +141,92 @@ class Docker:
         if json_output and (malformed_json or not process.stdout.strip()):
             raise ValueError("飞牛 fnOS CLI 未返回可识别的结果")
         return response
+
+    def installed_apps(self, **options):
+        """只保留飞牛已安装应用列表，用包名精确匹配目标和依赖。"""
+        result = self.run("app", "list", **options)
+        rows = result.get("list") if isinstance(result, dict) else result
+        if not isinstance(rows, list):
+            raise ValueError("无法读取飞牛应用状态")
+        apps = {}
+        for row in rows:
+            name = row.get("appName") if isinstance(row, dict) else None
+            if not isinstance(name, str) or not NAME.fullmatch(name) or name in apps:
+                raise ValueError("飞牛应用列表的标识缺失或重复")
+            apps[name] = row
+        return apps
+
+    @staticmethod
+    def check_dependencies(target, apps):
+        """只接受已运行的依赖和无需启停的运行时，不安装、更新或启动其他应用。"""
+        checked = set()
+        visiting = set()
+
+        def visit(name):
+            if name in checked:
+                return
+            if name in visiting:
+                raise ValueError("应用存在循环依赖，请在应用中心检查")
+            visiting.add(name)
+            app = apps.get(name)
+            if not app:
+                raise ValueError(f"未找到应用或依赖 {name}，请在应用中心检查")
+            if name != target:
+                control = app.get("control")
+                passive = (app.get("status") == "nostart" and isinstance(control, dict)
+                           and control.get("isStartStop") is False)
+                if not passive and app.get("status") != "running":
+                    raise ValueError(f"依赖 {name} 未就绪，请先在应用中心检查其运行状态")
+            dependencies = app.get("dependencyAppNames")
+            if dependencies is None and name != target:
+                dependencies = []
+            if (not isinstance(dependencies, list) or (name == target and not dependencies)
+                    or any(not isinstance(dep, str) or not NAME.fullmatch(dep) for dep in dependencies)):
+                raise ValueError("无法确认应用依赖，请在应用中心检查")
+            for dep in dependencies:
+                visit(dep)
+            visiting.remove(name)
+            checked.add(name)
+
+        visit(target)
+
+    def execute_app(self, address, tls_insecure, action, target):
+        """常规启动被依赖检查拦截时，仅对确认已停止且依赖就绪的目标执行兼容启动。"""
+        if action not in ("start", "stop"):
+            raise ValueError("飞牛应用只支持启动和停止")
+        options = {"address": address, "tls_insecure": tls_insecure}
+        status = self.run("app", "status", target, **options)
+        if not isinstance(status, dict) or status.get("appName") != target:
+            raise ValueError("无法确认应用身份，未提交启停操作")
+        message = check_app_state(action, status.get("status"))
+        if message:
+            return message
+        try:
+            self.run("app", action, target, "--yes", **options, timeout=180, json_output=False)
+        except AppStartDependencyError:
+            if action != "start":
+                raise
+            apps = self.installed_apps(**options)
+            self.check_dependencies(target, apps)
+            app = self.run("app", "status", target, **options)
+            if not isinstance(app, dict) or app.get("appName") != target:
+                raise ValueError("无法确认应用身份，已取消兼容启动")
+            if app.get("status") == "running":
+                return "应用已在运行，未重复启动"
+            if (app.get("status") != "stopped" or not isinstance(app.get("control"), dict)
+                    or app["control"].get("isStartStop") is not True
+                    or app.get("dependencyAppNames") != apps[target]["dependencyAppNames"]
+                    or app.get("version") != apps[target].get("version")):
+                raise ValueError("应用状态或依赖已变化，已取消兼容启动")
+            self.run("app", "restart", target, "--yes", **options, timeout=180, json_output=False)
+            deadline = time.monotonic() + CONFIRM_SECONDS
+            while (remaining := deadline - time.monotonic()) > 0:
+                current = self.run("app", "status", target, **options, timeout=min(10, remaining))
+                if isinstance(current, dict) and current.get("appName") == target and current.get("status") == "running":
+                    return "已通过飞牛应用中心兼容启动，已确认运行中"
+                time.sleep(2)
+            raise ValueError("飞牛应用中心未确认应用已运行，请检查应用日志")
+        return f"飞牛应用中心已完成{'启动' if action == 'start' else '停止'}请求"
 
     def begin(self, address, tls_insecure):
         result = self.run("login", "--authorize-only", "--agent-name", "fn-app-scheduler",
@@ -177,6 +274,26 @@ class Docker:
         if rows and not targets:
             raise ValueError("飞牛 Docker 列表缺少可识别的容器名称和标识")
         return sorted(targets, key=lambda row: row["id"].casefold())
+
+    def container_states(self, ids, options):
+        """列表可能把已退出的容器标成 error，按容器 ID 核对不明确的状态。"""
+        items = []
+        deadline = time.monotonic() + 15
+        for row in self.targets(**options):
+            if row["id"] not in ids:
+                continue
+            state = row["state"]
+            if state not in CONTAINER_STATES:
+                state = "unknown"
+                remaining = deadline - time.monotonic()
+                if remaining > 0:
+                    try:
+                        details = self.inspect_container(row["container_id"], options, timeout=min(5, remaining))
+                        state = inspected_state(details) or "unknown"
+                    except ValueError:
+                        pass
+            items.append({"id": row["id"], "label": row["label"], "state": state})
+        return items
 
     def inspect_container(self, container_id, options, timeout=10):
         result = self.run("docker", "container", "inspect", container_id, timeout=timeout, **options)
@@ -236,7 +353,10 @@ class Docker:
             return f"已拉取并在飞牛确认镜像 {image}"
         expected = {"running"} if action == "start" else {"exited", "stopped", "created"}
         state = inspected_state(details)
-        if state not in expected:
-            self.run("docker", "container", action, container_id, "--yes", timeout=90, json_output=False, **options)
-            self.confirm_state(container_id, options, expected, state)
+        if state in expected:
+            return f"{name} 已在运行，未重复启动" if action == "start" else f"{name} 已停止，未重复停止"
+        if state not in (("exited", "stopped", "created") if action == "start" else ("running", "paused")):
+            raise ValueError("容器状态未知或正在切换，未提交启停操作")
+        self.run("docker", "container", action, container_id, "--yes", timeout=90, json_output=False, **options)
+        self.confirm_state(container_id, options, expected, state)
         return f"{name} 已{'启动' if action == 'start' else '停止'}，已读回确认"

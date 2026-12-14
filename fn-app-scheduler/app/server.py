@@ -28,7 +28,7 @@ from container_icons import ContainerIcons
 from plan_backup import inspect_backup
 from failure_notifications import Destination, FailureNotifications, failure_text, load_webhook
 from ikuai import Ikuai, configuration
-from fnos_apps import command as app_command, execute as execute_app
+from fnos_apps import command as app_command, execute as execute_app, local_states
 from fnos_docker import ACTIONS as DOCKER_ACTIONS, AUTH_REQUIRED, UNSUPPORTED, Docker, local_address
 
 
@@ -228,6 +228,35 @@ class Plan:
         return [{key: value for key, value in item.items() if key != "container_id"}
                 for item in self.docker.targets(connection["url"], connection["tls_insecure"])]
 
+    def target_states(self, kind):
+        """按类型批量读取计划目标的实际状态，不占用调度锁等待外部服务。"""
+        with self.changed:
+            ids = {step["target"] for task in self.tasks for step in task["workflow"]["steps"]
+                   if step["kind"] == kind}
+        if not ids:
+            return []
+        if kind == "ikuai":
+            with self.ikuai_lock:
+                device = self.ikuai
+            if not device:
+                raise ValueError("请先在设置中连接爱快路由器")
+            return [{"id": r["id"], "label": r["label"], "state": r["state"]}
+                    for r in device.targets() if r["id"] in ids]
+
+        connection = self.docker_connection()
+        if not connection:
+            if kind == "app":
+                return local_states(ids)
+            raise ValueError(AUTH_REQUIRED)
+        options = {"address": connection["url"], "tls_insecure": connection["tls_insecure"]}
+        if kind == "app":
+            apps = self.docker.installed_apps(**options, timeout=12)
+            return [{"id": name, "label": row.get("name") or name, "state": row.get("status") or "unknown"}
+                    for name, row in apps.items() if name in ids]
+        if not connection.get("docker", True):
+            raise ValueError(AUTH_REQUIRED)
+        return self.docker.container_states(ids, options)
+
     def check_fnos_access(self, url, tls_insecure):
         count = None
         docker_error = app_center_error = ""
@@ -316,11 +345,10 @@ class Plan:
             if not connection:
                 return False, APP_AUTH_REQUIRED, reply.get("exit_code")
         try:
-            self.docker.run("app", action, target, "--yes", address=connection["url"],
-                            tls_insecure=connection["tls_insecure"], timeout=180, json_output=False)
+            message = self.docker.execute_app(connection["url"], connection["tls_insecure"], action, target)
         except ValueError as error:
             return False, str(error), None
-        return True, f"飞牛应用中心已完成{'启动' if action == 'start' else '停止'}请求", None
+        return True, message, None
 
     def active_destinations(self):
         with self.changed:
@@ -787,6 +815,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.json(200, self.server.plan.ikuai_status())
         if route == "api/docker":
             return self.json(200, self.server.plan.docker_status())
+        states = re.fullmatch(r"api/target-states/(app|container|ikuai)", route)
+        if states:
+            return self.json(200, {"items": self.server.plan.target_states(states[1])})
         if route == "api/preview":
             query = parse_qs(urlsplit(self.path).query)
             now = dt.datetime.now().astimezone()

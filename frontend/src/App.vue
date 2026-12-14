@@ -124,7 +124,8 @@ function timingDone() {
             </div>
           </header>
           <a-alert v-if="anyError" class="notice" :message="anyError" type="error" show-icon />
-          <PlansView v-show="page === 'plans'" :tasks="tasks" :ready="ready" :changing="changing" :mobile="mobile"
+          <PlansView v-show="page === 'plans'" :active="page === 'plans'" :latest-run="runs.find(run => run.finished_at)?.finished_at || ''"
+            :tasks="tasks" :ready="ready" :changing="changing" :mobile="mobile"
             @edit="openEditor" @action="confirm" @toggle="toggle" @copy="(task) => openEditor(task, false, true)"
             @timing="(task, action) => timingRequest = { task, action }" />
           <PreviewView v-if="page === 'preview'" />

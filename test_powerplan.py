@@ -74,6 +74,11 @@ class PowerPlanTest(unittest.TestCase):
             self.assertTrue(plan.run_one(plan.execute_step))
             self.assertEqual(rule["enabled"], "no")
             self.assertEqual(plan.snapshot()["runs"][0]["state"], "success")
+            with patch.object(Ikuai, "request", return_value=rule.copy()) as remote:
+                ok, message, _ = plan.execute_step("ikuai", "stop", target["id"])
+                self.assertTrue(ok)
+                self.assertIn("未重复", message)
+                self.assertEqual([call.args[0] for call in remote.call_args_list], ["GET"])
             rule["lan_port"] = "5001"
             ok, message, _ = plan.execute_step("ikuai", "start", target["id"])
             self.assertFalse(ok)
@@ -801,11 +806,119 @@ class PowerPlanTest(unittest.TestCase):
         with patch.object(self.server, "execute_app", return_value=denied), \
                 patch.object(self.plan, "docker_connection", return_value={
                     "url": "https://192.168.1.10:5667", "tls_insecure": True}), \
-                patch.object(self.plan.docker, "run", return_value=None) as cli:
+                patch.object(self.plan.docker, "run", side_effect=[{"appName": "qbittorrent", "status": "running"}, None]) as cli:
             self.assertTrue(self.plan.execute_step("app", "stop", "qbittorrent")[0])
-            cli.assert_called_once_with("app", "stop", "qbittorrent", "--yes",
-                                        address="https://192.168.1.10:5667", tls_insecure=True,
-                                        timeout=180, json_output=False)
+            self.assertEqual(cli.call_args_list[0].args, ("app", "status", "qbittorrent"))
+            cli.assert_called_with("app", "stop", "qbittorrent", "--yes",
+                                   address="https://192.168.1.10:5667", tls_insecure=True,
+                                   timeout=180, json_output=False)
+
+    def test_qbt_old_release_keeps_normal_start(self):
+        with patch.object(self.plan, "docker_connection", return_value={
+                "url": "https://192.168.1.10:5667", "tls_insecure": True, "app_center": True}), \
+                patch.object(self.plan.docker, "run", side_effect=[{"appName": "qBittorrent", "status": "stopped"}, None]) as cli:
+            self.assertTrue(self.plan.execute_step("app", "start", "qBittorrent")[0])
+            self.assertEqual(cli.call_count, 2)
+            cli.assert_called_with("app", "start", "qBittorrent", "--yes",
+                                   address="https://192.168.1.10:5667", tls_insecure=True,
+                                   timeout=180, json_output=False)
+
+    def test_qbt_start_dependency_diagnostic(self):
+        from fnos_docker import AppStartDependencyError
+        error = "Error: app-center start has dependency app changes that require App Center UI"
+        with patch("fnos_docker.Path.is_file", return_value=True), patch("fnos_docker.subprocess.run",
+                return_value=subprocess.CompletedProcess([], 1, "", error)):
+            with self.assertRaisesRegex(AppStartDependencyError, "应用依赖"):
+                self.plan.docker.run("app", "start", "qBittorrent", "--yes", json_output=False)
+
+    def test_app_preflight_already_done_and_unknown_status(self):
+        for action, state in (("start", "running"), ("stop", "stopped"), ("stop", "starting"), ("start", None)):
+            with self.subTest(action=action, state=state):
+                with patch.object(self.plan.docker, "run", return_value={"appName": "media", "status": state}) as cli:
+                    if state in ("running", "stopped"):
+                        self.assertIn("未重复", self.plan.docker.execute_app("", True, action, "media"))
+                    else:
+                        with self.assertRaises(ValueError):
+                            self.plan.docker.execute_app("", True, action, "media")
+                    self.assertEqual([call.args for call in cli.call_args_list], [("app", "status", "media")])
+                result = subprocess.CompletedProcess([], 0, state or "", "")
+                with patch.object(self.local_apps.subprocess, "run", return_value=result) as local:
+                    reply = self.local_apps.execute(dict(kind="app", target="media", action=action))
+                    self.assertEqual(reply["ok"], state in ("running", "stopped"))
+                    self.assertEqual(local.call_count, 1)
+                    self.assertEqual(local.call_args.args[0], ["appcenter-cli", "status", "media"])
+
+    def test_app_already_running_does_not_block_next_step(self):
+        task_id = self.plan.save({"name": "启动服务", "enabled": True, "triggers": [], "steps": [
+            {"kind": "app", "target": name, "action": "start"} for name in ("media", "backup")
+        ]}, "1000")
+        self.plan.manual(task_id, "1000")
+        connection = {"app_center": True, "url": "", "tls_insecure": False}
+        responses = [{"appName": "media", "status": "running"}, {"appName": "backup", "status": "stopped"}, None]
+        with patch.object(self.plan, "docker_connection", return_value=connection), \
+                patch.object(self.plan.docker, "run", side_effect=responses) as cli:
+            self.assertTrue(self.plan.run_one(self.plan.execute_step))
+        self.assertEqual([call.args for call in cli.call_args_list], [
+            ("app", "status", "media"), ("app", "status", "backup"), ("app", "start", "backup", "--yes")])
+        run = self.plan.snapshot()["runs"][0]
+        self.assertEqual(run["state"], "success")
+        self.assertIn("未重复", run["results"][0]["message"])
+
+    def test_app_compat_confirms_dependency_chain_and_target(self):
+        from fnos_docker import AppStartDependencyError
+        docker = self.plan.docker
+        for name, runtime in (("qBittorrent", "python312"), ("notes", "nodejs_v22")):
+            app = {"appName": name, "status": "stopped", "dependencyAppNames": [runtime],
+                   "control": {"isStartStop": True}, "version": "1"}
+            dep = {"appName": runtime, "status": "nostart", "control": {"isStartStop": False}}
+            listing = {"list": [app, dep]}
+            running = app | {"status": "running"}
+            for response in (running, app | {"status": "starting"}, app | {"dependencyAppNames": ["other"]},
+                             app | {"appName": "other"}, app | {"version": "2"}, app | {"control": {"isStartStop": False}}):
+                with patch.object(docker, "run", side_effect=[app, AppStartDependencyError(), listing, response]) as cli:
+                    if response == running:
+                        self.assertIn("未重复", docker.execute_app("", True, "start", name))
+                    else:
+                        with self.assertRaises(ValueError):
+                            docker.execute_app("", True, "start", name)
+                    self.assertEqual(cli.call_count, 4)
+            with patch.object(docker, "run", side_effect=[app, AppStartDependencyError(), listing, app, None, running]) as cli:
+                self.assertIn("已确认运行", docker.execute_app("", True, "start", name))
+                self.assertEqual(cli.call_args_list[4].args, ("app", "restart", name, "--yes"))
+                self.assertEqual(cli.call_args_list[5].args, ("app", "status", name))
+            for unsafe in ([], [dep | {"status": "stopped"}], [dep | {"control": {"isStartStop": True}}],
+                           [dep | {"dependencyAppNames": [name]}], [dep | {"dependencyAppNames": ["missing"]}]):
+                with patch.object(docker, "run", side_effect=[app, AppStartDependencyError(), {"list": [app, *unsafe]}]) as cli:
+                    with self.assertRaises(ValueError):
+                        docker.execute_app("", True, "start", name)
+                    self.assertEqual(cli.call_count, 3)
+            service = {"appName": "service", "status": "running", "dependencyAppNames": [runtime]}
+            docker.check_dependencies(name, {name: app | {"dependencyAppNames": [runtime, "service"]},
+                                             runtime: dep, "service": service})
+
+    def test_target_states_reads_only_planned_targets(self):
+        self.plan.save(self.data, "1000")
+        with patch.object(self.plan, "docker_connection", return_value={"url": "", "tls_insecure": True}), \
+                patch.object(self.plan.docker, "run", return_value={"list": [
+                    {"appName": "backup", "name": "备份", "status": "running"},
+                    {"appName": "other", "status": "stopped"}]}) as cli:
+            self.assertEqual(self.plan.target_states("app"), [{"id": "backup", "label": "备份", "state": "running"}])
+            self.assertEqual(self.plan.target_states("container"), [])
+            self.assertEqual(cli.call_count, 1)
+
+    def test_container_preflight_and_actual_state(self):
+        docker = self.plan.docker
+        row = {"id": "backup", "label": "backup", "state": "error", "container_id": "a"*64}
+        with patch.object(docker, "targets", return_value=[row]), patch.object(docker, "run") as cli:
+            for action, state in (("start", "running"), ("stop", "exited"), ("stop", "created"), ("start", "restarting")):
+                with patch.object(docker, "inspect_container", return_value={"State": {"Status": state}}):
+                    self.assertEqual(docker.container_states({"backup"}, {})[0]["state"], state)
+                    if state == "restarting":
+                        with self.assertRaises(ValueError):
+                            docker.execute("", True, action, "backup")
+                    else:
+                        self.assertIn("未重复", docker.execute("", True, action, "backup"))
+            cli.assert_not_called()
 
     def test_ikuai_https_certificate_option_survives_restart_and_reuses_key(self):
         from ikuai import Ikuai

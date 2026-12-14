@@ -104,7 +104,58 @@ h2 { margin: 0 0 10px; font-size: 16px; color: var(--ink); }
 .glass-slider output { text-align: right; font-variant-numeric: tabular-nums; }
 .preview-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 12px; }
 .preview-pages { justify-content: flex-end; margin: 12px 0 0; }
-.preview-actions { margin: 0 0 4px; padding-inline-start: 18px; }
+.plan-filter-tools, .mobile-current { display: flex; align-items: center; gap: 9px; min-width: 0; }
+.plan-filter-tools .task-search { min-width: 0; }
+.mobile-current { margin: 7px 0; color: var(--muted); }
+.mobile-current > small { flex: none; }
+.target-states { display: grid; gap: 5px; }
+.target-states small { overflow-wrap: anywhere; margin: 0 0 2px; }
+.status-notice { color: var(--workflow-error); padding: 8px 14px; margin: 0; font-size: 12px; }
+.status-badge {
+  display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+  padding: 2px 8px; line-height: 19px; font-size: 12px; font-weight: 550; white-space: nowrap;
+  border-radius: 6px; background: color-mix(in srgb, currentColor 10%, transparent);
+  color: var(--muted); font-variant-numeric: tabular-nums; vertical-align: middle;
+}
+.status-on { color: light-dark(#087347, #63e5b3); }
+.status-off { color: light-dark(#994805, #ffbd76); }
+.status-error { color: light-dark(#b52528, #ff8b92); }
+.status-pending { color: var(--selected-ink); }
+.status-complete { color: light-dark(#087347, #63e5b3); }
+.status-off .anticon { font-size: 10px; }
+.tile-heading .status-badge { margin-inline-start: auto; }
+.preview-day + .preview-day { margin-top: 16px; }
+.preview-day header { display: flex; align-items: baseline; gap: 10px; padding: 14px 22px; border-bottom: 1px solid var(--glass-line, var(--edge)); }
+.preview-day h2 { margin: 0; }
+.preview-day header time, .preview-day header span, .preview-actions small, .step-position { font-size: 12px; color: var(--muted); }
+.preview-day header span { margin-left: auto; }
+.timeline, .preview-actions { padding: 0; margin: 0; list-style: none; }
+.timeline { padding: 4px 22px 10px; }
+.time-slot { display: grid; grid-template-columns: 82px minmax(0, 1fr); }
+.time-slot > time { font-variant-numeric: tabular-nums; font-size: 18px; font-weight: 650; line-height: 24px; padding-top: 16px; color: var(--selected-ink); }
+.slot-events { position: relative; padding: 10px 0 10px 28px; min-width: 0; }
+.slot-events::before { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 2px; background: var(--selected-edge); }
+.time-slot:first-child .slot-events::before { top: 28px; }
+.time-slot:last-child .slot-events::before { bottom: auto; height: 28px; }
+.time-slot:only-child .slot-events::before { display: none; }
+.slot-events::after { content: ""; position: absolute; left: -4px; top: 23px; width: 10px; height: 10px; border-radius: 50%; background: var(--selected-ink); box-shadow: 0 0 0 4px var(--selected); }
+.preview-event { display: grid; grid-template-columns: minmax(0, 32%) minmax(0, 1fr); align-items: start; gap: 8px 20px; padding-block: 6px; }
+.preview-event + .preview-event { border-top: 1px solid var(--glass-line, var(--edge)); margin-top: 5px; padding-top: 11px; }
+.preview-name { display: grid; justify-items: start; gap: 4px; line-height: 24px; color: var(--ink); overflow-wrap: anywhere; }
+.preview-name .ant-tag { white-space: normal; max-width: 100%; }
+.preview-actions { display: grid; gap: 8px; }
+.preview-actions li { display: flex; align-items: center; gap: 6px 10px; flex-wrap: wrap; }
+.preview-target { overflow-wrap: anywhere; }
+@media (max-width: 760px) {
+  .plan-filter-tools { width: 100%; }
+  .preview-day header { padding: 11px 12px; }
+  .timeline { padding: 2px 12px 8px; }
+  .time-slot { grid-template-columns: 60px minmax(0, 1fr); }
+  .time-slot > time { font-size: 15px; }
+  .slot-events { padding-left: 16px; }
+  .preview-event { grid-template-columns: minmax(0, 1fr); }
+  .preview-actions li { gap: 4px 6px; }
+}
 .boot-option { padding-inline: 3px; }
 .about-card p { margin: 0 0 16px; }
 .about-card .about-foot { margin: 13px 0 0; color: var(--muted); }
@@ -203,7 +254,7 @@ h2 { margin: 0 0 10px; font-size: 16px; color: var(--ink); }
 .run-details { display: grid; gap: 12px; }
 .run-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
 .run-heading h3 { margin: 0; }
-.run-heading .ant-tag { margin-inline-end: 0; flex-shrink: 0; }
+.run-heading .status-badge { margin-inline-end: 0; flex-shrink: 0; }
 .run-target-id { display: block; color: var(--muted); overflow-wrap: anywhere; }
 .run-facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 130px), 1fr)); gap: 8px 12px; margin: 0; }
 .run-facts dt { color: var(--muted); font-size: 12px; }
@@ -250,6 +301,27 @@ h2 { margin: 0 0 10px; font-size: 16px; color: var(--ink); }
   background: radial-gradient(ellipse at 8% 9%, var(--glass-tint-a), transparent 56%),
     radial-gradient(ellipse at 95% 94%, var(--glass-tint-b), transparent 57%), var(--canvas);
   background-attachment: fixed;
+}
+/* 自选颜色在深浅主题间共用。深色下限制背景亮度，保留色相和原始设置。 */
+:root[data-surface=glass][data-theme=dark] {
+  --muted: #c0ccdf;
+  --glass-tint-a: color-mix(in srgb, var(--glass-color-a, #214263) 32%, var(--canvas));
+  --glass-tint-b: color-mix(in srgb, var(--glass-color-b, #392e56) 32%, var(--canvas));
+}
+@supports (color: oklch(from #fff min(l, .45) c h)) {
+  :root[data-surface=glass][data-theme=dark] {
+    --glass-tint-a: oklch(from var(--glass-color-a, #214263) min(l, .45) c h);
+    --glass-tint-b: oklch(from var(--glass-color-b, #392e56) min(l, .45) c h);
+  }
+}
+:root[data-surface=glass][data-theme=dark] .preview-toolbar .workflow-hint {
+  color: var(--ink);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+/* 高透明度、低模糊时避免下层表格文字透过弹层。 */
+:root[data-surface=glass][data-theme=dark] :is(.ant-drawer-section, .ant-modal-container) {
+  background-color: var(--glass-float);
 }
 [data-surface=glass] :is(.shell, .shell .content, .sidebar .ant-menu, .ant-table, .ant-table-container) {
   background: transparent;

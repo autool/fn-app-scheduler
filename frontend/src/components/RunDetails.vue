@@ -1,6 +1,7 @@
 <script setup lang="ts">
+import StatusBadge from "../components/StatusBadge.vue";
 import { computed, watch } from "vue";
-import { operationName, elapsedLabel, formatTime, kindNames, runMode, runStatus, savedName, stateColors,
+import { operationName, elapsedLabel, formatTime, kindNames, runMode, savedName,
   type Run, type StepResult } from "../domain/plan";
 import { useTargetDirectory } from "../composables/targetDirectory";
 
@@ -40,7 +41,7 @@ watch(steps, (items) => { void prepare(items); }, { immediate: true });
         <h3>{{ savedName(detail) }}</h3>
         <small class="workflow-hint">记录 #{{ detail.id }} · {{ runMode(detail) }} · {{ summary }}</small>
       </div>
-      <a-tag :color="stateColors[detail.state]">{{ runStatus(detail) }}</a-tag>
+      <StatusBadge :run="detail" />
     </div>
     <dl class="run-facts">
       <div><dt>排队时间</dt><dd>{{ timestamp(detail.queued) }}</dd></div>
@@ -58,7 +59,7 @@ watch(steps, (items) => { void prepare(items); }, { immediate: true });
             <strong>{{ operationName(step) }} {{ targetName(step) }}</strong>
             <small class="run-target-id">{{ kindNames[step.kind] }}<template v-if="step.kind !== 'ikuai' && targetName(step) !== step.target"> · {{ step.target }}</template></small>
           </div>
-          <a-tag :color="stateColors[step.state]">{{ runStatus(step) }}</a-tag>
+          <StatusBadge :run="step" />
         </div>
         <dl v-if="step.started_at || step.finished_at || step.exit_code != null" class="run-facts">
           <div><dt>开始</dt><dd>{{ timestamp(step.started_at) }}</dd></div>
@@ -68,7 +69,8 @@ watch(steps, (items) => { void prepare(items); }, { immediate: true });
         </dl>
         <p v-if="step.state === 'failure'" class="workflow-error run-reason"><strong>失败原因</strong> {{ failureReason(step) }}</p>
         <p v-else-if="step.state === 'skipped' && step.message" class="workflow-hint run-reason">{{ step.message }}</p>
-        <details v-if="step.message && step.state !== 'skipped'" class="command-output">
+        <p v-if="step.state === 'success' && step.message?.includes('未重复')" class="workflow-hint run-reason">{{ step.message }}</p>
+        <details v-else-if="step.message && step.state !== 'skipped'" class="command-output">
           <summary>命令输出</summary>
           <pre>{{ step.message }}</pre>
         </details>

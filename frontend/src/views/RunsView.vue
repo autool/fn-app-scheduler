@@ -1,7 +1,8 @@
 <script setup lang="ts">
+import StatusBadge from "../components/StatusBadge.vue";
 import { computed, ref, watch } from "vue";
 import { EyeOutlined } from "@antdv-next/icons";
-import { formatTime, kindNames, runMode, runStatus, savedName, stateColors, type Run } from "../domain/plan";
+import { formatTime, kindNames, runMode, savedName, type Run } from "../domain/plan";
 import { useTargetDirectory } from "../composables/targetDirectory";
 
 const props = defineProps<{ runs: Run[]; mobile: boolean }>();
@@ -43,7 +44,7 @@ const runColumns = [
           </template>
         </template>
         <template v-else-if="column.key === 'mode'">{{ runMode(record) }}</template>
-        <a-tag v-else-if="column.key === 'state'" :color="stateColors[record.state]">{{ runStatus(record) }}</a-tag>
+        <StatusBadge v-else-if="column.key === 'state'" :run="record" />
         <a-button v-else-if="column.key === 'actions'" size="small" type="link" aria-label="详情" @click="emit('details', record)">
           <template #icon><EyeOutlined aria-hidden="true" /></template>详情
         </a-button>
@@ -55,7 +56,7 @@ const runColumns = [
         <div class="tile-heading">
           <span class="tile-number">{{ (runPage - 1) * pageSize + index + 1 }}</span>
           <strong class="record-name">{{ savedName(record) }}</strong>
-          <a-tag :color="stateColors[record.state]">{{ runStatus(record) }}</a-tag>
+          <StatusBadge :run="record" />
         </div>
         <p class="tile-target">{{ record.results.length > 1 ? record.results.length + " 个子任务"
           : kindNames[record.kind] + " · " + targetName(record) }}</p>

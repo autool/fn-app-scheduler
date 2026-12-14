@@ -109,9 +109,6 @@ export const actionNames: Record<PlanAction, string> = {
 export function operationName({ kind, action }: Pick<PlanStep, "kind" | "action">): string {
   return kind === "ikuai" ? (action === "start" ? "启用" : "停用") : actionNames[action];
 }
-export const stateColors: Partial<Record<RunState, string>> = {
-  queued: "blue", running: "processing", success: "success", failure: "error", unknown: "warning"
-};
 
 /** 旧版本可能把应用名占位符保存成任务名，显示时用可识别的目标代替。 */
 export function savedName(record: Pick<Task, "name" | "kind" | "target">, fallback = record.target): string {

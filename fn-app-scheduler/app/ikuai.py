@@ -160,11 +160,12 @@ class Ikuai:
             return rule
 
         rule = read_rule()
+        if enabled_state(rule) == enabled:
+            return "端口映射已启用，未重复启用" if enabled else "端口映射已停用，未重复停用"
+        self.request("PATCH", path, {"enabled": "yes" if enabled else "no"})
+        rule = read_rule()
         if enabled_state(rule) != enabled:
-            self.request("PATCH", path, {"enabled": "yes" if enabled else "no"})
-            rule = read_rule()
-            if enabled_state(rule) != enabled:
-                raise ValueError("爱快未确认端口映射已切换")
+            raise ValueError("爱快未确认端口映射已切换")
         return ("已启用 " if enabled else "已停用 ") + self.target(rule)["label"]
 
 
