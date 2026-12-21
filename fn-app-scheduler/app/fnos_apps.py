@@ -12,6 +12,8 @@ from contextlib import ExitStack
 from itertools import islice
 from pathlib import Path
 
+import qbt_shutdown
+
 
 ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 PROTECTED_APPS = {"fn-app-scheduler", "python312"}
@@ -386,6 +388,20 @@ def execute(request):
     except ValueError as error:
         return {"ok": False, "message": str(error)}
     if message:
+        return {"ok": True, "message": message}
+    if action == "stop" and args[2].casefold() == "qbittorrent":
+        def checked_command(cmd):
+            result = run_command(cmd)
+            if not result["ok"]:
+                raise ValueError("qBittorrent 退出后同步飞牛状态失败，请检查应用中心")
+            return result["message"].strip()
+
+        try:
+            message = qbt_shutdown.stop(APP_ROOT / args[2],
+                                        lambda: checked_command(["appcenter-cli", "status", args[2]]),
+                                        lambda: checked_command(args))
+        except ValueError as error:
+            return {"ok": False, "message": str(error)}
         return {"ok": True, "message": message}
     return run_command(args)
 

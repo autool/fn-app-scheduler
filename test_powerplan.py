@@ -806,12 +806,105 @@ class PowerPlanTest(unittest.TestCase):
         with patch.object(self.server, "execute_app", return_value=denied), \
                 patch.object(self.plan, "docker_connection", return_value={
                     "url": "https://192.168.1.10:5667", "tls_insecure": True}), \
-                patch.object(self.plan.docker, "run", side_effect=[{"appName": "qbittorrent", "status": "running"}, None]) as cli:
-            self.assertTrue(self.plan.execute_step("app", "stop", "qbittorrent")[0])
-            self.assertEqual(cli.call_args_list[0].args, ("app", "status", "qbittorrent"))
-            cli.assert_called_with("app", "stop", "qbittorrent", "--yes",
+                patch.object(self.plan.docker, "run", side_effect=[{"appName": "media", "status": "running"}, None]) as cli:
+            self.assertTrue(self.plan.execute_step("app", "stop", "media")[0])
+            self.assertEqual(cli.call_args_list[0].args, ("app", "status", "media"))
+            cli.assert_called_with("app", "stop", "media", "--yes",
                                    address="https://192.168.1.10:5667", tls_insecure=True,
                                    timeout=180, json_output=False)
+
+    def test_qbt_stop_does_not_force_after_timeout(self):
+        import qbt_shutdown
+        docker = self.plan.docker
+        name = "qBittorrent"
+        for state in ("running", "stopped"):
+            with patch.object(qbt_shutdown, "shutdown", side_effect=ValueError("等待超时")) as shutdown, \
+                    patch.object(docker, "run", return_value={"appName": name, "status": state}) as cli:
+                if state == "running":
+                    with self.assertRaisesRegex(ValueError, "等待超时"):
+                        docker.execute_app("", True, "stop", name)
+                    shutdown.assert_called_once()
+                else:
+                    self.assertIn("未重复", docker.execute_app("", True, "stop", name))
+                    shutdown.assert_not_called()
+                cli.assert_called_once_with("app", "status", name, address="", tls_insecure=True)
+        with patch.object(qbt_shutdown, "shutdown", side_effect=ValueError("等待超时")), \
+                patch.object(self.local_apps, "run_command", return_value={"ok": True, "message": "running"}) as cli:
+            reply = self.local_apps.execute({"kind": "app", "target": name, "action": "stop"})
+            self.assertFalse(reply["ok"])
+            cli.assert_called_once_with(["appcenter-cli", "status", name])
+
+    def test_qbt_syncs_stale_started_flag_only_after_exit(self):
+        name = "qBittorrent"
+        events = []
+        states = iter(["running", "start", "stopped"])
+
+        def run(*args, **kwargs):
+            events.append(args[1])
+            if args[1] == "status":
+                return {"appName": name, "status": next(states)}
+
+        with patch("qbt_shutdown.shutdown", side_effect=lambda _: events.append("exit") or "已退出"), \
+                patch("qbt_shutdown.ensure_exited", side_effect=lambda _: events.append("check")), \
+                patch.object(self.plan.docker, "run", side_effect=run):
+            self.assertIn("已确认停止", self.plan.docker.execute_app("", True, "stop", name))
+        self.assertEqual(events, ["status", "exit", "status", "check", "stop", "status", "check"])
+
+    def test_qbt_never_stops_replacement_or_already_stopped_process(self):
+        for state in ("running", "stopped"):
+            with patch("qbt_shutdown.shutdown", return_value="已退出"), \
+                    patch("qbt_shutdown.ensure_exited") as check, \
+                    patch.object(self.local_apps, "run_command", side_effect=[
+                        {"ok": True, "message": "running"}, {"ok": True, "message": state}]) as cli:
+                if state == "running":
+                    check.side_effect = ValueError("检测到新实例")
+                reply = self.local_apps.execute({"kind": "app", "target": "qBittorrent", "action": "stop"})
+                self.assertEqual(reply["ok"], state == "stopped")
+                self.assertEqual([call.args[0][1] for call in cli.call_args_list], ["status", "status"])
+
+    def test_qbt_web_request_stays_local_and_validates_version(self):
+        import qbt_shutdown
+        with patch("qbt_shutdown.http.client.HTTPConnection") as connection:
+            response = connection.return_value.getresponse.return_value.__enter__.return_value
+            for status, body in ((403, b""), (302, b""), (200, b"<html>")):
+                response.status, response.read.return_value = status, body
+                with self.assertRaises(ValueError):
+                    qbt_shutdown.web_request(8085)
+            response.read.return_value = b"v5.3.1"
+            qbt_shutdown.web_request(8085)
+            qbt_shutdown.web_request(8085, shutdown=True)
+            connection.assert_called_with("127.0.0.1", 8085, timeout=5)
+            self.assertEqual(connection.return_value.request.call_args.args, ("POST", "/api/v2/app/shutdown"))
+
+    def test_qbt_waits_for_process_exit_not_just_web_response(self):
+        import qbt_shutdown
+        package = Path(self.tmp.name)
+        (package / "var").mkdir()
+        (package / "var" / "app.pid").write_bytes(b"1234\n")
+        with patch("qbt_shutdown.os.pidfd_open", create=True, return_value=99), \
+                patch("qbt_shutdown.os.close") as close, \
+                patch("qbt_shutdown.select.poll", create=True) as poll, \
+                patch("qbt_shutdown.select.POLLIN", create=True, new=1), \
+                patch("qbt_shutdown.process_port", return_value=8085) as port, \
+                patch("qbt_shutdown.web_request") as request:
+            wait = poll.return_value.poll
+            wait.side_effect = [[], [(99, 1)]]
+            self.assertIn("退出", qbt_shutdown.shutdown(package))
+            request.assert_called_with(8085, shutdown=True)
+            wait.assert_called_with(qbt_shutdown.EXIT_TIMEOUT * 1000)
+            close.assert_called_once_with(99)
+            wait.side_effect = [[], []]
+            with self.assertRaisesRegex(ValueError, "未强制结束"):
+                qbt_shutdown.shutdown(package)
+            wait.side_effect = [[], [(99, 1)]]
+            request.side_effect = [None, ConnectionResetError()]
+            self.assertIn("退出", qbt_shutdown.shutdown(package))
+            request.reset_mock(side_effect=True)
+            wait.side_effect = [[]]
+            port.side_effect = [8085, 8086]
+            with self.assertRaisesRegex(ValueError, "实例已变化"):
+                qbt_shutdown.shutdown(package)
+            request.assert_called_once_with(8085)
 
     def test_qbt_old_release_keeps_normal_start(self):
         with patch.object(self.plan, "docker_connection", return_value={
@@ -864,17 +957,22 @@ class PowerPlanTest(unittest.TestCase):
         self.assertEqual(run["state"], "success")
         self.assertIn("未重复", run["results"][0]["message"])
 
-    def test_app_compat_confirms_dependency_chain_and_target(self):
+    @patch("fnos_docker.Docker._start_request")
+    def test_app_compat_confirms_dependency_chain_and_target(self, request):
         from fnos_docker import AppStartDependencyError
         docker = self.plan.docker
         for name, runtime in (("qBittorrent", "python312"), ("notes", "nodejs_v22")):
             app = {"appName": name, "status": "stopped", "dependencyAppNames": [runtime],
                    "control": {"isStartStop": True}, "version": "1"}
-            dep = {"appName": runtime, "status": "nostart", "control": {"isStartStop": False}}
+            dep = {"appName": runtime, "version": "1", "status": "nostart", "control": {"isStartStop": False}}
+            check = {"appName": runtime, "isInstalled": True, "isMatch": True, "installedAppInfo": dep}
+            report = {"isSystemVersionMatch": True, "dependencyApps": [check]}
+            request.return_value = report
             listing = {"list": [app, dep]}
             running = app | {"status": "running"}
             for response in (running, app | {"status": "starting"}, app | {"dependencyAppNames": ["other"]},
                              app | {"appName": "other"}, app | {"version": "2"}, app | {"control": {"isStartStop": False}}):
+                request.reset_mock()
                 with patch.object(docker, "run", side_effect=[app, AppStartDependencyError(), listing, response]) as cli:
                     if response == running:
                         self.assertIn("未重复", docker.execute_app("", True, "start", name))
@@ -882,10 +980,25 @@ class PowerPlanTest(unittest.TestCase):
                         with self.assertRaises(ValueError):
                             docker.execute_app("", True, "start", name)
                     self.assertEqual(cli.call_count, 4)
-            with patch.object(docker, "run", side_effect=[app, AppStartDependencyError(), listing, app, None, running]) as cli:
-                self.assertIn("已确认运行", docker.execute_app("", True, "start", name))
-                self.assertEqual(cli.call_args_list[4].args, ("app", "restart", name, "--yes"))
-                self.assertEqual(cli.call_args_list[5].args, ("app", "status", name))
+                    request.assert_called_once_with(name, submit=False, address="", tls_insecure=True)
+            request.reset_mock()
+            with patch.object(docker, "run", side_effect=[app, AppStartDependencyError(), listing, app, running]) as cli:
+                self.assertIn("已直接启动", docker.execute_app("", True, "start", name))
+                self.assertEqual([call.args for call in cli.call_args_list], [
+                    ("app", "status", name), ("app", "start", name, "--yes"), ("app", "list"),
+                    ("app", "status", name), ("app", "status", name)])
+                self.assertEqual([(call.args, call.kwargs["submit"]) for call in request.call_args_list],
+                                 [((name,), False), ((name,), True)])
+            for invalid in (None, report | {"isSystemVersionMatch": False}, report | {"dependencyApps": []},
+                            *[report | {"dependencyApps": [check | change]} for change in (
+                                {"isMatch": False}, {"isInstalled": False}, {"appName": "unexpected"},
+                                {"installedAppInfo": dep | {"version": "2"}},
+                                {"installedAppInfo": dep | {"status": "stopped"}})]):
+                request.reset_mock()
+                request.return_value = invalid
+                with patch.object(docker, "run", side_effect=[app, AppStartDependencyError(), listing]), self.assertRaises(ValueError):
+                    docker.execute_app("", True, "start", name)
+                request.assert_called_once_with(name, submit=False, address="", tls_insecure=True)
             for unsafe in ([], [dep | {"status": "stopped"}], [dep | {"control": {"isStartStop": True}}],
                            [dep | {"dependencyAppNames": [name]}], [dep | {"dependencyAppNames": ["missing"]}]):
                 with patch.object(docker, "run", side_effect=[app, AppStartDependencyError(), {"list": [app, *unsafe]}]) as cli:
@@ -895,6 +1008,33 @@ class PowerPlanTest(unittest.TestCase):
             service = {"appName": "service", "status": "running", "dependencyAppNames": [runtime]}
             docker.check_dependencies(name, {name: app | {"dependencyAppNames": [runtime, "service"]},
                                              runtime: dep, "service": service})
+
+    def test_app_direct_start_only_uses_matching_local_session(self):
+        docker = self.plan.docker
+        session = {"host": "192.168.1.10", "port": 5667, "scheme": "https", "accessToken": "fixture",
+                   "oauthScope": "trim.appcenter.all", "tls_insecure": False}
+        options = {"address": "https://192.168.1.10:5667", "tls_insecure": False}
+        with patch("fnos_docker.local_address", return_value=(session["host"], session["port"])), \
+                patch("fnos_docker.Path.read_bytes") as read, patch("fnos_docker.http.client.HTTPSConnection") as https:
+            for change in ({"host": "192.168.1.20"}, {"port": 443}, {"scheme": "http"}, {"tls_insecure": True},
+                           {"oauthScope": "trim.docker.all"}, {"accessToken": ""}):
+                read.return_value = json.dumps(session | change).encode()
+                with self.assertRaises(ValueError):
+                    docker._start_request("example", submit=True, **options)
+            https.assert_not_called()
+            read.return_value = json.dumps(session).encode()
+            response = https.return_value.getresponse.return_value.__enter__.return_value
+            response.status = 200
+            response.read.return_value = b'{"code":0,"data":{}}'
+            for submit, suffix in ((False, "check"), (True, "start")):
+                docker._start_request("example", submit=submit, **options)
+                call = https.return_value.request.call_args
+                self.assertEqual(call.args, ("POST", "/ogh/ac/h/app-center/v1/start/" + suffix))
+                self.assertEqual(json.loads(call.kwargs["body"])["appName"], "example")
+            for status, body in ((403, b""), (302, b""), (200, b"{}"), (200, b'{"code":10500}'), (200, b"invalid")):
+                response.status, response.read.return_value = status, body
+                with self.assertRaises(ValueError):
+                    docker._start_request("example", submit=True, **options)
 
     def test_target_states_reads_only_planned_targets(self):
         self.plan.save(self.data, "1000")

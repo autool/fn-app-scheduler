@@ -1,17 +1,20 @@
 """Call fnOS Docker with the administrator's delegated OAuth session."""
 
+import http.client
 import ipaddress
 import json
 import os
 import platform
 import re
 import socket
+import ssl
 import subprocess
 import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from fnos_apps import check_app_state
+import qbt_shutdown
+from fnos_apps import APP_ROOT, check_app_state
 
 
 ACTIONS = {"start", "stop", "pull"}
@@ -190,17 +193,94 @@ class Docker:
 
         visit(target)
 
+    def _start_request(self, target, *, submit, address, tls_insecure):
+        """只通过本机应用中心的授权代理检查或启动目标，沿用 CLI 刚刚验证的会话。"""
+        host, port = local_address(address)
+        try:
+            profile = self.config_dir / "profiles" / "scheduler-docker.json"
+            session = json.loads(profile.read_bytes())
+        except (OSError, ValueError, RecursionError):
+            raise ValueError("无法读取飞牛授权，请重新授权应用中心") from None
+        if (not isinstance(session, dict) or session.get("scheme") != "https"
+                or session.get("host") != host or session.get("port") != port
+                or session.get("tls_insecure", False) is not tls_insecure
+                or not isinstance(session.get("oauthScope"), str)
+                or "trim.appcenter.all" not in session["oauthScope"].split()
+                or not isinstance(session.get("accessToken"), str) or not session["accessToken"]):
+            raise ValueError("飞牛授权与本机应用中心不匹配，请重新授权")
+        headers = {"Content-Type": "application/json", "Accept": "application/json",
+                   "Authorization": "Bearer " + session["accessToken"]}
+        if session.get("x_access_code"):
+            headers.update({"X-Access-Code": session["x_access_code"], "X-Access-Source": "app"})
+        payload = {"appName": target, "language": "zh-CN"}
+        endpoint = "start" if submit else "check"
+        context = ssl.create_default_context()
+        if tls_insecure:
+            context.check_hostname = False
+            context.verify_mode = ssl.CERT_NONE
+        connection = http.client.HTTPSConnection(host, port, timeout=30 if submit else 10, context=context)
+        try:
+            connection.request("POST", "/ogh/ac/h/app-center/v1/start/" + endpoint,
+                               body=json.dumps(payload), headers=headers)
+            with connection.getresponse() as response:
+                status = response.status
+                raw = response.read(1024 * 1024 + 1)
+        except (OSError, http.client.HTTPException, ValueError):
+            raise ValueError("无法确认飞牛应用中心的启动请求结果，请检查应用状态") from None
+        finally:
+            connection.close()
+        if status in (401, 403):
+            raise ValueError("请在设置的「飞牛授权」中授权「应用中心」")
+        if status != 200 or len(raw) > 1024 * 1024:
+            raise ValueError(f"飞牛应用中心启动接口返回异常（HTTP {status}）")
+        try:
+            reply = json.loads(raw)
+        except (ValueError, RecursionError):
+            raise ValueError("无法识别飞牛应用中心的启动响应") from None
+        if not isinstance(reply, dict) or type(reply.get("code")) is not int:
+            raise ValueError("飞牛应用中心未返回有效的启动结果")
+        if reply["code"] != 0:
+            raise ValueError(f"飞牛应用中心拒绝启动（错误码 {reply['code']}），请检查应用和依赖")
+        return reply.get("data")
+
+    @staticmethod
+    def _check_start_requirements(report, target, apps):
+        """要求应用中心确认系统兼容、所有声明的依赖已安装且版本匹配。"""
+        if not isinstance(report, dict) or report.get("isSystemVersionMatch") is not True:
+            raise ValueError("无法确认系统版本满足启动要求，请在应用中心检查")
+        dependencies = report.get("dependencyApps")
+        expected = set(apps[target]["dependencyAppNames"])
+        if not isinstance(dependencies, list) or len(dependencies) != len(expected):
+            raise ValueError("应用中心返回的依赖列表已变化，未提交启动操作")
+        for dep in dependencies:
+            name = dep.get("appName") if isinstance(dep, dict) else None
+            if not isinstance(name, str) or name not in expected:
+                raise ValueError("无法确认启动依赖的身份")
+            expected.remove(name)
+            info = dep.get("installedAppInfo")
+            if (dep.get("isInstalled") is not True or dep.get("isMatch") is not True
+                    or not isinstance(info, dict) or info.get("appName") != name
+                    or info.get("version") != apps[name].get("version")
+                    or info.get("status") != apps[name].get("status")):
+                raise ValueError(f"依赖 {name} 未就绪或版本不匹配，请在应用中心检查")
+
     def execute_app(self, address, tls_insecure, action, target):
-        """常规启动被依赖检查拦截时，仅对确认已停止且依赖就绪的目标执行兼容启动。"""
+        """只提交目标动作。CLI 要求确认依赖时，复核依赖和停止状态后直接启动。"""
         if action not in ("start", "stop"):
             raise ValueError("飞牛应用只支持启动和停止")
         options = {"address": address, "tls_insecure": tls_insecure}
-        status = self.run("app", "status", target, **options)
-        if not isinstance(status, dict) or status.get("appName") != target:
-            raise ValueError("无法确认应用身份，未提交启停操作")
-        message = check_app_state(action, status.get("status"))
+        def read_state():
+            status = self.run("app", "status", target, **options)
+            if not isinstance(status, dict) or status.get("appName") != target:
+                raise ValueError("无法确认应用身份，未提交启停操作")
+            return status.get("status")
+
+        message = check_app_state(action, read_state())
         if message:
             return message
+        if action == "stop" and target.casefold() == "qbittorrent":
+            return qbt_shutdown.stop(APP_ROOT / target, read_state, lambda: self.run(
+                "app", "stop", target, "--yes", **options, timeout=90, json_output=False))
         try:
             self.run("app", action, target, "--yes", **options, timeout=180, json_output=False)
         except AppStartDependencyError:
@@ -208,6 +288,8 @@ class Docker:
                 raise
             apps = self.installed_apps(**options)
             self.check_dependencies(target, apps)
+            report = self._start_request(target, submit=False, **options)
+            self._check_start_requirements(report, target, apps)
             app = self.run("app", "status", target, **options)
             if not isinstance(app, dict) or app.get("appName") != target:
                 raise ValueError("无法确认应用身份，已取消兼容启动")
@@ -218,12 +300,12 @@ class Docker:
                     or app.get("dependencyAppNames") != apps[target]["dependencyAppNames"]
                     or app.get("version") != apps[target].get("version")):
                 raise ValueError("应用状态或依赖已变化，已取消兼容启动")
-            self.run("app", "restart", target, "--yes", **options, timeout=180, json_output=False)
+            self._start_request(target, submit=True, **options)
             deadline = time.monotonic() + CONFIRM_SECONDS
             while (remaining := deadline - time.monotonic()) > 0:
                 current = self.run("app", "status", target, **options, timeout=min(10, remaining))
                 if isinstance(current, dict) and current.get("appName") == target and current.get("status") == "running":
-                    return "已通过飞牛应用中心兼容启动，已确认运行中"
+                    return "依赖检查通过，已直接启动并确认运行中"
                 time.sleep(2)
             raise ValueError("飞牛应用中心未确认应用已运行，请检查应用日志")
         return f"飞牛应用中心已完成{'启动' if action == 'start' else '停止'}请求"
